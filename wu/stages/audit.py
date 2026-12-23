@@ -1,7 +1,7 @@
 # wu/stages/audit.py - 読み取り専用監査ステージ(3 本)
 #
 # 責務:
-# - audit_tiles: 公開面(タイル+サイドカー)の整合計測(local#NN の原因切り分け)。
+# - audit_atlas: 公開面(台帳・星・索引)の整合計測。
 # - audit_names: 銀河/銀河団の命名内訳 + ラベルのテンプレ出力。
 # - audit_layout: 座標 run の spill 文脈・平坦度(null 対比)・重心配置率・相関。
 #
@@ -14,9 +14,9 @@ from __future__ import annotations
 
 from argparse import Namespace
 
+from ..audit import atlas as at_mod
 from ..audit import layout as al_mod
 from ..audit import names as an_mod
-from ..audit import tiles as at_mod
 from ..pipeline.stage import Param, stage
 
 
@@ -26,15 +26,15 @@ def _rc(name: str, rc) -> None:
 
 
 @stage(
-    name="audit_tiles",
-    title="公開面の整合監査(タイル/サイドカー/タイトル。読み取り専用)",
+    name="audit_atlas",
+    title="公開面の整合監査(台帳/星/索引。読み取り専用)",
     group="audit",
-    params=(Param("limit", int, 20, "詳細表示する不良タイルの上限"),),
-    inputs=("spatial.bootstrap", "spatial.tiles"),
+    params=(Param("limit", int, 20, "表示する不整合の上限"),),
+    inputs=("atlas.universe", "atlas.stars", "atlas.index"),
     outputs=(),
 )
-def run_audit_tiles(ctx) -> None:
-    _rc("audit_tiles", at_mod.main(Namespace(base=str(ctx.dirs.base),
+def run_audit_atlas(ctx) -> None:
+    _rc("audit_atlas", at_mod.main(Namespace(base=str(ctx.dirs.base),
                                              limit=ctx.params["limit"])))
 
 

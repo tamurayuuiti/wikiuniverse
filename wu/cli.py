@@ -4,6 +4,9 @@
 取得・解析・コミュニティ検出・カタログ・座標・出版・監査はすべて
 `python -m wu run <stage>` で実行する(契約は wu/stages/ と wu/pipeline/)。
 
+配信:
+  serve      ビューアと検索・関連・航路 API を起動する(要: wu run publish)
+
 研究・実験系コマンド(ステージ化していないもの):
   subset-id  Extract page-id-window subset (対照/ベースライン用)
   subset-bfs Extract BFS subset from seed titles
@@ -146,6 +149,12 @@ def cmd_run(a):
     sys.exit(rc)
 
 
+def cmd_serve(a):
+    """ビューアと API をローカルで配信する。"""
+    from .atlas.serve import main as serve
+    serve(a)
+
+
 def main():
     # Windows コンソール(cp932 等)で日本語タイトル出力時にクラッシュしないための保険
     try:
@@ -182,6 +191,11 @@ def main():
     p.add_argument("--hub-weight", default=None, help="'log' or 'deg<alpha>' e.g. deg1, deg0.5")
     p.add_argument("--engine", default="igraph", choices=["igraph", "leidenalg"])
     p.set_defaults(fn=cmd_analyze)
+
+    p = sub.add_parser("serve", help="ビューアと API の配信(ローカル)")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8000)
+    p.set_defaults(fn=cmd_serve)
 
     # ---- パイプライン基盤(stages/plan/run)。ステージ契約は wu/stages/ 参照 ----
     p = sub.add_parser("stages", help="登録済みステージと入出力契約の一覧")

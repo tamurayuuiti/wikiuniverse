@@ -1,5 +1,5 @@
 {
- "_comment": "銀河団(マクロ)ラベルの手動キュレーション表 = 正典。export_viewer_tiles.py は data/final/macro_label_overrides.json を読むため、このファイルをそこへコピーして使う。空 label のマクロは既定導出(rep_titles 先頭 16 文字)。_ で始まるキーは無視される。大規模な再レイアウト後は audit_names.py --dump-macro-labels の新テンプレートと突き合わせて見直す。",
+ "_comment": "銀河団(マクロ)ラベルの手動キュレーション表 = 正典。publish ステージ は data/final/macro_label_overrides.json を読むため、このファイルをそこへコピーして使う。空 label のマクロは既定導出(rep_titles 先頭 16 文字)。_ で始まるキーは無視される。大規模な再レイアウト後は audit_names.py --dump-macro-labels の新テンプレートと突き合わせて見直す。",
  "macros": [
   {
    "macro_id": 2,

@@ -1,0 +1,20 @@
+{
+  "_comment": [
+    "宇宙の色分け = 分野。銀河団(macro_id)を人の目で 11 の分野へまとめたもの。",
+    "macro_id は正典の分割(macro_tag=res1)のもの。再分割したら見直すこと。",
+    "ここに無い銀河団は「その他」(灰)で表示される。"
+  ],
+  "fields": [
+    {"key": "geo", "name": "地理・交通", "color": "#58d68a", "macros": [2, 28, 12, 42, 35, 47, 34, 62, 48, 40, 57, 52, 53, 46, 41, 54, 50, 51, 87, 85, 45, 11]},
+    {"key": "world", "name": "世界・軍事", "color": "#7fa6ff", "macros": [1, 18, 39, 43]},
+    {"key": "asia", "name": "中国・朝鮮半島", "color": "#ff8d5c", "macros": [5, 27]},
+    {"key": "media", "name": "芸能・メディア", "color": "#ff6fa8", "macros": [8, 33, 61]},
+    {"key": "fiction", "name": "映画・ゲーム", "color": "#b184ff", "macros": [10, 19]},
+    {"key": "music", "name": "音楽", "color": "#ef7bff", "macros": [9]},
+    {"key": "society", "name": "学術・社会・暮らし", "color": "#ffe08a", "macros": [4, 25, 44, 29, 26, 38]},
+    {"key": "nature", "name": "科学・自然", "color": "#52e0e6", "macros": [7, 23, 14]},
+    {"key": "tech", "name": "数学・情報・技術", "color": "#4fb4ff", "macros": [0, 6, 37]},
+    {"key": "history", "name": "歴史・宗教・神話", "color": "#ffb454", "macros": [13, 31, 30, 24, 59]},
+    {"key": "sports", "name": "スポーツ", "color": "#ff6b5e", "macros": [3, 17, 22, 21, 15, 16, 36, 20, 32]}
+  ]
+}

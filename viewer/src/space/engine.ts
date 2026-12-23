@@ -1,0 +1,847 @@
+// src/space/engine.ts
+// 宇宙の描画エンジン: 星・リンク・星座・航路・文字を毎フレーム描き、入力を受ける。
+//
+// 責務:
+// - 画面の状態(store.scene)が変わったら、行き先を決めて飛ぶ
+// - WebGL(星と実リンク)と、その上に重ねる 2D canvas(文字・星座・航路)の描画
+// - 指しているものの判定(星・銀河・星座の節)とクリックの解釈
+// - 処理が重い環境での画質の自動調整(解像度 → 暗い星の数の順に落とす)
+//
+// 注意:
+// - 状態を直接書くのは hover・started・playing だけ。移動や選択は voyage.ts を呼ぶ。
+// - 星座の節は「本物の星の位置」から飛んでくる。並べ替えは見やすさのためで、
+//   実際の位置は宇宙のあちこちにあることを、登場の動きで伝える。
+
+import * as THREE from 'three'
+import type { Article } from '@/data/api'
+import type { Atlas, Vec3 } from '@/data/atlas'
+import { fieldOf, galaxyOf, starPosition } from '@/data/atlas'
+import { useStore } from '@/state/store'
+import type { Hover, State } from '@/state/store'
+import { choose, openGalaxy, stepBack, visitStop } from '@/state/voyage'
+import { arrange } from './constellation'
+import { Glow } from './glow'
+import { LabelPainter } from './labels'
+import type { Label } from './labels'
+import { Rig, eyeOf } from './rig'
+import type { View } from './rig'
+import { Stars } from './stars'
+import { Titles } from './titles'
+
+const FOV = 46
+const HOME: View = { target: [-95, 0, 0], dist: 1950, yaw: -1.25, pitch: 0.95 }
+const INK = '#eef2ff'
+const STAY_SECS = 3.0
+/** 年や日付の記事は、どこでも上位に来て名札を占めるので出さない(指せば出る)。 */
+const DATE = /^(紀元前)?\d+(年|月|世紀)/
+
+interface Placed {
+  x: number
+  y: number
+  depth: number
+}
+
+interface Constellation {
+  article: Article
+  center: Vec3
+  home: Vec3[]
+  spot: { x: number; y: number }[]
+  colors: string[]
+  born: number
+}
+
+export class Engine {
+  private readonly atlas: Atlas
+  private readonly root: HTMLElement
+  private readonly renderer: THREE.WebGLRenderer
+  private readonly canvas2: HTMLCanvasElement
+  private readonly ctx: CanvasRenderingContext2D
+  private readonly scene = new THREE.Scene()
+  private readonly camera = new THREE.PerspectiveCamera(FOV, 1, 0.02, 20000)
+  private readonly stars: Stars
+  private readonly glow: Glow
+  private readonly rig = new Rig({ ...HOME, dist: 3400, pitch: 1.3, yaw: -2.0 })
+  private readonly labels = new LabelPainter()
+  private readonly titles = new Titles()
+  private readonly abort = new AbortController()
+  private readonly calm = matchMedia('(prefers-reduced-motion: reduce)').matches
+  private readonly fieldColor: string[]
+  private readonly vec = new THREE.Vector3()
+  private links: THREE.LineSegments | null = null
+  private linkGain = 0
+  private sky: Constellation | null = null
+  private unsub: () => void = () => {}
+  private raf = 0
+  private w = 1
+  private h = 1
+  private dpr = 1
+  private shift = 0
+  private shiftGoal = 0
+  private rise = 0.17
+  private mapFade = 1
+  private boxes: number[][] = []
+  private boxDue = 0
+  private last = 0
+  private time = 0
+  private gain = 1
+  private stay = 0
+  private stopView: View | null = null
+  private depart = 0
+  private pointer: { x: number; y: number } | null = null
+  private readonly touches = new Map<number, { x: number; y: number }>()
+  private moved = 0
+  private pinch = 0
+  private pickDue = 0
+  private slow = 0
+  private quality = 0
+
+  constructor(root: HTMLElement, atlas: Atlas) {
+    this.root = root
+    this.atlas = atlas
+    this.renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' })
+    this.renderer.outputColorSpace = THREE.LinearSRGBColorSpace // 現像(glow.ts)で画面の色まで作る
+    this.renderer.autoClear = false
+    this.renderer.setClearColor(0x000000, 0)
+    THREE.ColorManagement.enabled = false
+    this.canvas2 = document.createElement('canvas')
+    root.append(this.renderer.domElement, this.canvas2)
+    const ctx = this.canvas2.getContext('2d')
+    if (!ctx) throw new Error('2D canvas を初期化できません')
+    this.ctx = ctx
+    this.stars = new Stars(atlas)
+    this.glow = new Glow(this.renderer)
+    this.scene.add(this.stars.points)
+    this.camera.up.set(0, 0, 1)
+    this.fieldColor = atlas.fields.map(f => f.color)
+    this.bindInput()
+    new ResizeObserver(() => this.resize()).observe(root)
+    this.resize()
+    this.applyWeights()
+    this.unsub = useStore.subscribe((s, p) => this.onState(s, p))
+    this.rig.flyTo(this.home(), undefined, this.calm)
+    this.onState(useStore.getState(), { ...useStore.getState(), scene: { kind: 'universe' } })
+    this.last = performance.now()
+    this.raf = requestAnimationFrame(this.frame)
+  }
+
+  dispose(): void {
+    cancelAnimationFrame(this.raf)
+    this.unsub()
+    this.abort.abort()
+    this.clearLinks()
+    this.stars.dispose()
+    this.glow.dispose()
+    this.renderer.dispose()
+    this.root.replaceChildren()
+  }
+
+  // ---- 状態 → 行き先 -------------------------------------------------------
+
+  private onState(s: State, p: State): void {
+    if (s.fields !== p.fields) this.applyWeights()
+    if (s.scene === p.scene) return
+    this.applyWeights()
+    const sc = s.scene
+    if (sc.kind !== 'article') this.sky = null
+    this.clearLinks()
+    // パネルに隠れない位置へ、注視点を画面の左へ寄せる。
+    this.shiftGoal = sc.kind === 'universe' || this.w < 900 ? 0 : 175
+    if (sc.kind === 'universe') this.fly(this.home())
+    else if (sc.kind === 'galaxy') {
+      const g = this.atlas.galaxies[sc.gal]
+      this.fly({ target: [g.x, g.y, g.z], dist: Math.max(g.r * 3.1, 2), pitch: 0.95 })
+    } else if (sc.kind === 'article') this.enterArticle(sc.article)
+    else this.enterStop(sc.route.stops.map(x => x.id), sc.at, p.scene.kind !== 'route')
+  }
+
+  /** 縦長の画面でも、題や検索欄のある導入の間も、全体が入る距離から眺める。 */
+  private home(): View {
+    return { ...HOME, dist: HOME.dist * Math.max(1, 1.3 / (this.w / this.h)) * (useStore.getState().started ? 1 : 1.35) }
+  }
+
+  private fly(to: Partial<View>, done?: () => void): void {
+    this.rig.flyTo(to, done, this.calm)
+  }
+
+  private enterArticle(a: Article): void {
+    const { atlas } = this
+    const g = atlas.galaxies[a.galaxy]
+    const center = starPosition(atlas, a.id, a.galaxy)
+    const dist = Math.min(26, Math.max(3.2, g.r * 0.5))
+    this.sky = {
+      article: a,
+      center,
+      home: a.related.map(r => starPosition(atlas, r.id, r.galaxy)),
+      spot: arrange(a.related.map(r => r.score), a.web),
+      colors: a.related.map(r => fieldOf(atlas, r.galaxy).color),
+      born: Infinity,
+    }
+    const sky = this.sky
+    this.setLinks(a)
+    this.fly({ target: center, dist, pitch: Math.min(0.9, Math.max(0.35, this.rig.view.pitch)) }, () => {
+      sky.born = this.time
+    })
+  }
+
+  private enterStop(ids: number[], at: number, fresh: boolean): void {
+    this.stay = 0
+    const pos = starPosition(this.atlas, ids[at])
+    const g = this.atlas.galaxies[galaxyOf(this.atlas.galaxies, ids[at])]
+    const next = ids[Math.min(at + 1, ids.length - 1)]
+    const to = starPosition(this.atlas, next)
+    // 次の目的地が奥に見える向きから、その星を眺める。
+    const yaw = next === ids[at] ? this.rig.view.yaw : Math.atan2(pos[1] - to[1], pos[0] - to[0]) + 0.35
+    const view = { target: pos, dist: Math.max(6, g.r * 1.1), yaw, pitch: 0.42 }
+    this.stopView = view
+    this.depart = 0
+    if (!fresh) {
+      this.fly(view)
+      return
+    }
+    // まず航路の全体を見せる。ひと息おいて、play() が最初の駅へ寄せる。
+    const pts = ids.map(i => starPosition(this.atlas, i))
+    const mid = [0, 1, 2].map(k => pts.reduce((s, p) => s + p[k], 0) / pts.length) as Vec3
+    const r = Math.max(...pts.map(p => Math.hypot(p[0] - mid[0], p[1] - mid[1], p[2] - mid[2])))
+    this.fly({ target: mid, dist: Math.max(60, r * 2.9), pitch: 0.75 }, () => {
+      this.depart = this.time + 1.3
+    })
+  }
+
+  private applyWeights(): void {
+    const { scene, fields } = useStore.getState()
+    const { galaxies, macros } = this.atlas
+    const other = this.atlas.fields.length - 1
+    const focus = scene.kind === 'galaxy' ? scene.gal : scene.kind === 'article' ? scene.article.galaxy : -1
+    const onRoute = scene.kind === 'route' ? new Set(scene.route.stops.map(s => s.galaxy)) : null
+    this.stars.setWeights(i => {
+      const m = galaxies[i].macro
+      const f = m >= 0 ? macros[m].field : other
+      let w = fields.size && !fields.has(f) ? 0.035 : 1
+      if (scene.kind === 'article') w *= i === focus ? 0.3 : 0.2
+      else if (scene.kind === 'galaxy' && i !== focus) w *= 0.42
+      else if (onRoute) w *= onRoute.has(i) ? 0.85 : 0.34
+      return w
+    }, galaxies.length)
+  }
+
+  // ---- 実リンク -------------------------------------------------------------
+
+  private clearLinks(): void {
+    if (!this.links) return
+    this.scene.remove(this.links)
+    this.links.geometry.dispose()
+    ;(this.links.material as THREE.Material).dispose()
+    this.links = null
+  }
+
+  private setLinks(a: Article): void {
+    this.clearLinks()
+    const n = a.links.length
+    if (!n) return
+    const pos = new Float32Array(n * 6)
+    const col = new Float32Array(n * 6)
+    const from = starPosition(this.atlas, a.id, a.galaxy)
+    const c = new THREE.Color()
+    a.links.forEach((id, i) => {
+      const g = galaxyOf(this.atlas.galaxies, id)
+      pos.set(from, i * 6)
+      pos.set(starPosition(this.atlas, id, g), i * 6 + 3)
+      c.set(fieldOf(this.atlas, g).color)
+      col.set([c.r * 0.5, c.g * 0.5, c.b * 0.5, c.r, c.g, c.b], i * 6)
+    })
+    const geo = new THREE.BufferGeometry()
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3))
+    geo.setAttribute('color', new THREE.BufferAttribute(col, 3))
+    this.links = new THREE.LineSegments(
+      geo,
+      new THREE.LineBasicMaterial({
+        vertexColors: true,
+        transparent: true,
+        opacity: 0,
+        depthTest: false,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        toneMapped: false,
+      }),
+    )
+    this.links.frustumCulled = false
+    this.linkGain = 0
+    this.scene.add(this.links)
+  }
+
+  // ---- 毎フレーム -----------------------------------------------------------
+
+  private resize(): void {
+    this.w = Math.max(1, this.root.clientWidth)
+    this.h = Math.max(1, this.root.clientHeight)
+    const cap = [1.5, 1.0, 0.75, 0.75][this.quality]
+    this.dpr = Math.min(window.devicePixelRatio || 1, cap)
+    this.renderer.setPixelRatio(this.dpr)
+    this.renderer.setSize(this.w, this.h)
+    this.glow.resize(Math.round(this.w * this.dpr), Math.round(this.h * this.dpr))
+    const d2 = Math.min(window.devicePixelRatio || 1, 2)
+    this.canvas2.width = Math.round(this.w * d2)
+    this.canvas2.height = Math.round(this.h * d2)
+    this.ctx.setTransform(d2, 0, 0, d2, 0, 0)
+    this.stars.setFraction([1, 1, 0.6, 0.35][this.quality])
+  }
+
+  /** 重い状態が続いたら 1 段ずつ画質を落とす(戻さない = 行き来でちらつかせない)。 */
+  private watchSpeed(ms: number): void {
+    if (this.time < 3 || ms > 400 || document.hidden) return
+    this.slow = ms > 38 ? this.slow + 1 : Math.max(0, this.slow - 2)
+    if (this.slow > 50 && this.quality < 3) {
+      this.quality++
+      this.slow = 0
+      this.resize()
+    }
+  }
+
+  private readonly frame = (now: number): void => {
+    this.raf = requestAnimationFrame(this.frame)
+    const ms = now - this.last
+    this.last = now
+    this.watchSpeed(ms)
+    // コマ落ちしても旅の長さは変えない(極端な中断だけ切り詰める)。
+    this.tick(Math.min(0.25, ms / 1000), now)
+  }
+
+  /** 1 コマ分だけ時間を進めて描く。 */
+  tick(dt: number, now = performance.now()): void {
+    this.time += dt
+    const s = useStore.getState()
+    if (!s.started && !this.calm) this.rig.drift(dt * 0.018)
+    this.rig.update(dt)
+    this.shift += (this.shiftGoal - this.shift) * (1 - Math.exp(-dt * 4))
+    // 導入の間は、題と検索欄に隠れないよう宇宙を上へ寄せる。
+    // 狭い画面では案内が下に出るので、そのときも上へ寄せる。
+    const up = !s.started ? 0.17 : this.w < 900 && s.scene.kind !== 'universe' ? 0.18 : 0
+    this.rise += (up - this.rise) * (1 - Math.exp(-dt * 3))
+    this.placeCamera()
+    this.play(s, dt)
+
+    // 引くほど星が密に重なるので絞り、銀河ひとつを眺める距離では開く。
+    const d = this.rig.view.dist
+    const want = 14 - 10.4 * ramp(Math.log(d), 4.6, 6.6)
+    this.gain += (want - this.gain) * (1 - Math.exp(-dt * 3))
+    const proj = (this.h * this.dpr) / (2 * Math.tan((FOV * Math.PI) / 360))
+    this.stars.update(this.time, dt, proj, this.dpr, 1)
+    if (this.links) {
+      this.linkGain += (1 - this.linkGain) * (1 - Math.exp(-dt * 1.2))
+      const n = s.scene.kind === 'article' ? s.scene.article.links.length : 1
+      ;(this.links.material as THREE.LineBasicMaterial).opacity =
+        (this.linkGain * Math.min(0.2, 1.3 / Math.sqrt(n))) / this.gain
+    }
+    this.renderer.setRenderTarget(this.glow.target)
+    this.renderer.clear()
+    this.renderer.render(this.scene, this.camera)
+    this.glow.present(this.gain)
+    this.drawOverlay(s, dt)
+    if (this.pointer && !this.rig.flying && now > this.pickDue) {
+      this.pickDue = now + 40
+      this.setHover(this.pick(this.pointer.x, this.pointer.y, s))
+    }
+  }
+
+  private placeCamera(): void {
+    const v = this.rig.view
+    const e = eyeOf(v)
+    this.camera.position.set(...e)
+    this.camera.lookAt(...v.target)
+    this.camera.aspect = this.w / this.h
+    this.camera.near = Math.max(0.01, v.dist * 0.002)
+    this.camera.setViewOffset(this.w, this.h, this.shift, this.rise * this.h, this.w, this.h)
+    this.camera.updateMatrixWorld()
+  }
+
+  /** 航路の自動再生: 立ち寄り先でひと息おいて次へ進む。 */
+  private play(s: State, dt: number): void {
+    if (s.scene.kind !== 'route' || !s.playing || this.rig.flying) return
+    const v = this.stopView
+    if (v && !this.near(v)) {
+      // 全体を眺めているか、利用者が離れたあとに再開した。駅へ寄ってから数え始める。
+      if (this.time >= this.depart) this.fly(v)
+      return
+    }
+    this.stay += dt
+    if (this.stay < STAY_SECS) return
+    this.stay = 0
+    const { at, route } = s.scene
+    if (at + 1 < route.stops.length) visitStop(at + 1, true)
+    else useStore.setState({ playing: false })
+  }
+
+  private near(v: View): boolean {
+    const now = this.rig.view
+    const off = Math.hypot(...now.target.map((x, i) => x - v.target[i]))
+    return off < v.dist * 0.05 && now.dist < v.dist * 1.6
+  }
+
+  private project(p: Vec3): Placed {
+    this.vec.set(...p).applyMatrix4(this.camera.matrixWorldInverse)
+    const depth = -this.vec.z
+    this.vec.applyMatrix4(this.camera.projectionMatrix)
+    return { x: ((this.vec.x + 1) * this.w) / 2, y: ((1 - this.vec.y) * this.h) / 2, depth }
+  }
+
+  private pxPer(depth: number): number {
+    return this.h / (2 * Math.tan((FOV * Math.PI) / 360)) / Math.max(depth, 1e-3)
+  }
+
+  // ---- 文字・星座・航路 -----------------------------------------------------
+
+  private drawOverlay(s: State, dt: number): void {
+    const { ctx } = this
+    ctx.clearRect(0, 0, this.w, this.h)
+    if (s.bare && s.scene.kind === 'universe') return
+    const labels: Label[] = []
+    if (this.time > this.boxDue) {
+      this.boxDue = this.time + 0.4
+      this.boxes = this.occupied()
+    }
+    this.mapFade += ((s.scene.kind === 'article' ? 0 : 1) - this.mapFade) * (1 - Math.exp(-dt * 3))
+    if (s.scene.kind === 'route') this.drawRoute(s, labels)
+    else if (this.sky) this.drawSky(this.sky, s, labels)
+    if (!s.bare) {
+      this.drawTrail(s)
+      if (this.mapFade > 0.02) this.mapLabels(s, labels)
+    }
+    this.drawHover(s)
+    this.labels.paint(ctx, labels, dt, this.boxes)
+  }
+
+  /** 画面の道具が占める領域(地図の文字を下に潜らせない)。 */
+  private occupied(): number[][] {
+    const o = this.root.getBoundingClientRect()
+    return [...document.querySelectorAll('.panel, .search, .legend, .tools, .trail, .welcome h1')].map(e => {
+      const r = e.getBoundingClientRect()
+      return [r.left - o.left, r.top - o.top, r.right - o.left, r.bottom - o.top]
+    })
+  }
+
+  private mapLabels(s: State, out: Label[]): void {
+    const { atlas } = this
+    const dim = this.mapFade * (s.scene.kind === 'route' ? 0.5 : 1)
+    const hiddenField = (f: number): boolean => s.fields.size > 0 && !s.fields.has(f)
+    for (let i = 0; i < atlas.macros.length; i++) {
+      const m = atlas.macros[i]
+      if (hiddenField(m.field)) continue
+      const p = this.project([m.x, m.y, m.z])
+      if (p.depth <= 0) continue
+      const px = m.r * this.pxPer(p.depth)
+      // 銀河団の中へ入ったら、その名前は役目を終える。
+      const a = ramp(px, 9, 20) * (1 - ramp(px, this.h * 0.55, this.h * 0.95))
+      if (a < 0.12) continue
+      out.push({
+        key: `m${i}`, text: m.label, x: p.x, y: p.y, size: Math.min(27, 10.5 + px * 0.062),
+        color: tint(this.fieldColor[m.field], 0.62), alpha: a * dim, rank: 5000 + px, weight: 600,
+      })
+    }
+    for (let i = 0; i < atlas.galaxies.length; i++) {
+      const g = atlas.galaxies[i]
+      if (g.n < 2) continue
+      const p = this.project([g.x, g.y, g.z])
+      if (p.depth <= 0) continue
+      const px = g.r * this.pxPer(p.depth)
+      if (px < 15 || p.x < -200 || p.x > this.w + 200 || p.y < -80 || p.y > this.h + 80) continue
+      const field = g.macro >= 0 ? atlas.macros[g.macro].field : atlas.fields.length - 1
+      if (hiddenField(field)) continue
+      const own = s.scene.kind === 'galaxy' && s.scene.gal === i
+      const a = ramp(px, 15, 34) * (1 - ramp(px, this.h * 0.5, this.h * 0.9)) * (own ? 0 : 1)
+      if (a > 0.12) {
+        out.push({
+          key: `g${i}`, text: g.label, x: p.x, y: p.y + Math.min(px * 0.62, 90) + 8,
+          size: Math.min(17, 10.5 + px * 0.03), color: tint(this.fieldColor[field], 0.78),
+          alpha: a * 0.92 * dim, rank: 1000 + px,
+        })
+      }
+      if (px > this.h * 0.16) this.starLabels(i, px, out, dim)
+    }
+  }
+
+  private starLabels(gal: number, px: number, out: Label[], dim: number): void {
+    const names = this.titles.get(gal)
+    if (!names) return
+    const g = this.atlas.galaxies[gal]
+    // 近づくほど、名の知れていない記事まで名札を出す。
+    const count = Math.min(names.length, Math.round(10 + (px / this.h) ** 2 * 260), 1600)
+    for (let k = 0; k < count; k++) {
+      if (DATE.test(names[k])) continue
+      const p = this.project(starPosition(this.atlas, g.start + k, gal))
+      if (p.depth <= 0 || p.x < 0 || p.x > this.w || p.y < 0 || p.y > this.h) continue
+      const near = this.pxPer(p.depth)
+      const a = ramp(near * 0.4 + (40 - k) * 0.5, 4, 16)
+      if (a < 0.02) continue
+      out.push({
+        key: `s${g.start + k}`, text: names[k], x: p.x, y: p.y + 13,
+        size: Math.min(15, 10.5 + near * 0.05), color: INK, alpha: a * 0.82 * dim,
+        rank: 500 - k * 0.4 + Math.min(near, 200),
+      })
+    }
+  }
+
+  /** 星座の節の現在位置(本物の星の位置 → 星座の位置)。 */
+  private nodeAt(sky: Constellation, i: number): Placed & { t: number } {
+    const wait = this.calm ? 0 : i * 0.045
+    const t = this.calm && this.time >= sky.born ? 1 : ramp(this.time - sky.born - wait, 0, 1.05)
+    const e = 1 - (1 - t) ** 3
+    const c = this.project(sky.center)
+    const z = this.zoomScale(sky)
+    // 横は案内の手前まで、縦は検索欄と下の道具の間に収める(題名の幅も見込む)。
+    const rx = Math.max(90, Math.min(this.w / 2 - this.shift - 85, this.h * 0.6)) * z
+    const ry = this.h * (this.w < 900 ? 0.17 : 0.35) * z
+    const to = { x: c.x + sky.spot[i].x * rx, y: c.y - sky.spot[i].y * ry }
+    if (e >= 1) return { ...to, depth: c.depth, t }
+    const from = this.project(sky.home[i])
+    if (from.depth <= 0) return { ...to, depth: c.depth, t }
+    const fx = Math.min(this.w * 1.5, Math.max(-this.w * 0.5, from.x))
+    const fy = Math.min(this.h * 1.5, Math.max(-this.h * 0.5, from.y))
+    return { x: fx + (to.x - fx) * e, y: fy + (to.y - fy) * e, depth: c.depth, t }
+  }
+
+  /** 利用者がズームしたとき、星座も一緒に伸び縮みさせる。 */
+  private zoomScale(sky: Constellation): number {
+    const g = this.atlas.galaxies[sky.article.galaxy]
+    const base = Math.min(26, Math.max(3.2, g.r * 0.5))
+    return Math.min(2.2, Math.max(0.12, (base / this.rig.view.dist) ** 0.8))
+  }
+
+  private drawSky(sky: Constellation, s: State, labels: Label[]): void {
+    const { ctx } = this
+    const c = this.project(sky.center)
+    if (c.depth <= 0) return
+    const own = fieldOf(this.atlas, sky.article.galaxy).color
+    const nodes = sky.spot.map((_, i) => this.nodeAt(sky, i))
+    const hot = s.hover?.kind === 'node' ? s.hover.index : -1
+    ctx.lineCap = 'round'
+    for (const [a, b] of sky.article.web) {
+      const t = Math.min(nodes[a].t, nodes[b].t)
+      const lit = hot === a || hot === b
+      if (t <= 0.5) continue
+      line(ctx, nodes[a], nodes[b], lit ? INK : '#9fb2e8', (t - 0.5) * 2 * (lit ? 0.6 : 0.16), lit ? 1.3 : 0.9, 9)
+    }
+    nodes.forEach((p, i) => {
+      if (p.t <= 0) return
+      const strong = sky.article.related[i].link === 'both'
+      line(ctx, c, p, sky.colors[i], p.t * (i === hot ? 0.95 : strong ? 0.5 : 0.28), i === hot ? 2.2 : strong ? 1.5 : 1, 13)
+    })
+    const pulse = this.calm ? 0 : Math.sin(this.time * 1.6) * 1.2
+    spark(ctx, c.x, c.y, 7.5, own, 1)
+    ring(ctx, c.x, c.y, 15 + pulse, INK, 0.6)
+    labels.push({ key: 'sky-c', text: sky.article.title, x: c.x, y: c.y + 33, size: 21, color: '#ffffff', alpha: 1, rank: 1e6, weight: 600 })
+    nodes.forEach((p, i) => {
+      if (p.t <= 0) return
+      const r = sky.article.related[i]
+      spark(ctx, p.x, p.y, (i === hot ? 5.6 : 3.4 + r.score * 1.8), sky.colors[i], p.t)
+      if (i === hot) ring(ctx, p.x, p.y, 12, INK, 0.7)
+      labels.push({
+        key: `n${sky.article.id}-${r.id}`, text: r.title.length > 22 ? `${r.title.slice(0, 21)}…` : r.title,
+        x: p.x, y: p.y + 18, size: 13 + r.score * 2.5, color: i === hot ? '#ffffff' : tint(sky.colors[i], 0.8),
+        alpha: p.t, rank: 9e5 - i + (i === hot ? 1e4 : 0),
+      })
+    })
+  }
+
+  private drawRoute(s: State, labels: Label[]): void {
+    if (s.scene.kind !== 'route') return
+    const { ctx } = this
+    const { stops } = s.scene.route
+    const at = s.scene.at
+    const pts = stops.map(x => starPosition(this.atlas, x.id, x.galaxy))
+    for (let i = 1; i < pts.length; i++) {
+      const done = i <= at
+      const color = done ? '#ffe7b0' : '#8fb4ff'
+      this.arc(pts[i - 1], pts[i], color, done ? 0.95 : 0.55, done ? 2.4 : 1.6, !done)
+    }
+    stops.forEach((x, i) => {
+      const p = this.project(pts[i])
+      if (p.depth <= 0) return
+      const here = i === at
+      spark(ctx, p.x, p.y, here ? 7 : 4.6, fieldOf(this.atlas, x.galaxy).color, 1)
+      if (here) ring(ctx, p.x, p.y, 15 + (this.calm ? 0 : Math.sin(this.time * 1.6) * 1.2), INK, 0.7)
+      labels.push({
+        key: `r${i}-${x.id}`, text: x.title, x: p.x, y: p.y + (here ? 34 : 21), size: here ? 21 : 14.5,
+        color: here ? '#ffffff' : '#dbe5ff', alpha: 1, rank: 1e6 - Math.abs(i - at), weight: 600,
+      })
+    })
+  }
+
+  /** 2 つの星を結ぶ、少し持ち上がった弧。 */
+  private arc(a: Vec3, b: Vec3, color: string, alpha: number, width: number, dashed: boolean): void {
+    const { ctx } = this
+    const lift = Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) * 0.13
+    ctx.beginPath()
+    let pen = false
+    for (let k = 0; k <= 64; k++) {
+      const t = k / 64
+      const p = this.project([
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t + lift * 4 * t * (1 - t),
+      ])
+      if (p.depth <= 0.05) {
+        pen = false
+        continue
+      }
+      if (pen) ctx.lineTo(p.x, p.y)
+      else ctx.moveTo(p.x, p.y)
+      pen = true
+    }
+    ctx.strokeStyle = color
+    ctx.lineCap = 'round'
+    ctx.globalAlpha = alpha * 0.2
+    ctx.lineWidth = width * 4.5
+    ctx.stroke()
+    ctx.globalAlpha = alpha
+    ctx.lineWidth = width
+    if (dashed) {
+      ctx.setLineDash([2, 9])
+      ctx.lineDashOffset = this.calm ? 0 : -this.time * 14
+    }
+    ctx.stroke()
+    ctx.setLineDash([])
+    ctx.globalAlpha = 1
+  }
+
+  /** これまでの足あとを、宇宙と銀河の眺めに細い線で残す。 */
+  private drawTrail(s: State): void {
+    if ((s.scene.kind !== 'universe' && s.scene.kind !== 'galaxy') || s.trail.length === 0) return
+    const pts = s.trail.map(t => starPosition(this.atlas, t.id, t.galaxy))
+    for (let i = 1; i < pts.length; i++) this.arc(pts[i - 1], pts[i], '#ffd9a0', 0.42, 1.1, false)
+    for (const q of pts) {
+      const p = this.project(q)
+      if (p.depth > 0) spark(this.ctx, p.x, p.y, 2.6, '#ffe7b0', 0.9)
+    }
+  }
+
+  private drawHover(s: State): void {
+    const h = s.hover
+    if (!h || h.kind === 'node') return
+    const g = this.atlas.galaxies[h.gal]
+    if (h.kind === 'star') {
+      const p = this.project(starPosition(this.atlas, h.id, h.gal))
+      ring(this.ctx, p.x, p.y, 9, INK, 0.85)
+      return
+    }
+    const p = this.project([g.x, g.y, g.z])
+    if (p.depth > 0) ring(this.ctx, p.x, p.y, g.r * this.pxPer(p.depth) + 4, INK, 0.28)
+  }
+
+  // ---- 入力 -----------------------------------------------------------------
+
+  private setHover(h: Hover | null): void {
+    const cur = useStore.getState().hover
+    if (!h && !cur) return
+    useStore.setState({ hover: h })
+    this.root.style.cursor = h ? 'pointer' : 'grab'
+  }
+
+  private pick(x: number, y: number, s: State): Hover | null {
+    const { atlas } = this
+    if (this.sky && this.time >= this.sky.born) {
+      let best = -1
+      let bd = 26
+      for (let i = 0; i < this.sky.spot.length; i++) {
+        const p = this.nodeAt(this.sky, i)
+        // 題名も含めて当たりとみなす。
+        const d = Math.min(Math.hypot(p.x - x, p.y - y), Math.hypot((p.x - x) * 0.35, (p.y + 18 - y) * 1.5))
+        if (p.t > 0.9 && d < bd) [best, bd] = [i, d]
+      }
+      return best >= 0 ? { kind: 'node', index: best, x, y } : null
+    }
+    if (s.scene.kind === 'route') return null
+    let galaxy = -1
+    let gd = Infinity
+    const near: { i: number; depth: number }[] = []
+    for (let i = 0; i < atlas.galaxies.length; i++) {
+      const g = atlas.galaxies[i]
+      const p = this.project([g.x, g.y, g.z])
+      if (p.depth <= -g.r) continue
+      const px = g.r * this.pxPer(Math.max(p.depth, g.r * 0.4))
+      const d = Math.hypot(p.x - x, p.y - y)
+      if (d > Math.max(px, 7)) continue
+      if (px > this.h * 0.09) near.push({ i, depth: p.depth })
+      const rel = d / Math.max(px, 7) + p.depth / 1e5
+      if (g.n > 1 && px > 4 && px < this.h * 0.6 && rel < gd) [galaxy, gd] = [i, rel]
+    }
+    near.sort((a, b) => a.depth - b.depth)
+    let star = -1
+    let sg = -1
+    let bd = Infinity
+    for (const { i } of near.slice(0, 6)) {
+      const g = atlas.galaxies[i]
+      for (let k = 0; k < g.n; k++) {
+        const p = this.project(starPosition(atlas, g.start + k, i))
+        if (p.depth <= 0) continue
+        const d = Math.hypot(p.x - x, p.y - y)
+        if (d > 13) continue
+        // 近い星を優先しつつ、重なっていれば有名な記事を選ぶ。
+        const c = d - atlas.mag[g.start + k] * 0.035
+        if (c < bd) [star, sg, bd] = [g.start + k, i, c]
+      }
+    }
+    if (star >= 0) {
+      const title = this.titles.get(sg)?.[star - atlas.galaxies[sg].start] ?? null
+      return { kind: 'star', id: star, gal: sg, title, x, y }
+    }
+    return galaxy >= 0 ? { kind: 'galaxy', gal: galaxy, x, y } : null
+  }
+
+  private click(x: number, y: number): void {
+    const s = useStore.getState()
+    const h = this.pick(x, y, s)
+    if (!h) return
+    if (h.kind === 'node' && this.sky) void choose(this.sky.article.related[h.index].id)
+    else if (h.kind === 'star') void choose(h.id)
+    else if (h.kind === 'galaxy') openGalaxy(h.gal)
+  }
+
+  private bindInput(): void {
+    const el = this.canvas2
+    const opt = { signal: this.abort.signal }
+    const at = (e: MouseEvent): { x: number; y: number } => {
+      const r = el.getBoundingClientRect()
+      return { x: e.clientX - r.left, y: e.clientY - r.top }
+    }
+    const perPx = (): number => (2 * Math.tan((FOV * Math.PI) / 360)) / this.h
+    // 利用者が視点を動かしたら自動再生は止める(勝手に視点を戻さない)。
+    const begin = (): void => {
+      this.depart = 0
+      useStore.setState({ started: true, playing: false })
+    }
+    el.addEventListener('pointerdown', e => {
+      el.setPointerCapture(e.pointerId)
+      this.touches.set(e.pointerId, at(e))
+      if (this.touches.size === 1) this.moved = 0
+      this.pinch = 0
+    }, opt)
+    el.addEventListener('pointermove', e => {
+      const p = at(e)
+      const prev = this.touches.get(e.pointerId)
+      if (!prev) {
+        this.pointer = e.pointerType === 'touch' ? null : p
+        return
+      }
+      this.touches.set(e.pointerId, p)
+      const dx = p.x - prev.x
+      const dy = p.y - prev.y
+      this.moved += Math.abs(dx) + Math.abs(dy)
+      if (this.moved < 5) return
+      this.pointer = null
+      this.setHover(null)
+      if (this.touches.size >= 2) {
+        const [a, b] = [...this.touches.values()]
+        const d = Math.hypot(a.x - b.x, a.y - b.y)
+        if (this.pinch > 0) this.rig.zoom(this.pinch / Math.max(d, 1))
+        this.pinch = d
+        this.rig.pan(dx / 2, dy / 2, perPx())
+      } else if (e.shiftKey || e.buttons & 6) this.rig.pan(dx, dy, perPx())
+      else this.rig.rotate(dx, dy)
+      begin()
+    }, opt)
+    const end = (e: PointerEvent): void => {
+      if (!this.touches.delete(e.pointerId)) return
+      this.pinch = 0
+      if (e.type === 'pointerup' && this.moved < 5 && e.button === 0 && this.touches.size === 0) {
+        this.click(at(e).x, at(e).y)
+      }
+    }
+    el.addEventListener('pointerup', end, opt)
+    el.addEventListener('pointercancel', end, opt)
+    el.addEventListener('pointerleave', () => {
+      this.pointer = null
+      this.setHover(null)
+    }, opt)
+    el.addEventListener('contextmenu', e => e.preventDefault(), opt)
+    el.addEventListener('wheel', e => {
+      e.preventDefault()
+      const p = at(e)
+      const step = Math.min(120, Math.max(-120, e.deltaMode === 1 ? e.deltaY * 30 : e.deltaY))
+      const k = perPx()
+      // 記事を開いている間は、その星を中心に保ったまま寄り引きする。
+      const lock = useStore.getState().scene.kind === 'article'
+      const cx = this.w / 2 - this.shift
+      this.rig.zoom(Math.exp(step * 0.0021), lock ? 0 : (p.x - cx) * k, lock ? 0 : -(p.y - this.h / 2) * k)
+      begin()
+    }, { ...opt, passive: false })
+    window.addEventListener('keydown', e => {
+      if (e.target instanceof HTMLInputElement || e.ctrlKey || e.metaKey || e.altKey) return
+      const move: Record<string, [number, number]> = {
+        ArrowLeft: [40, 0], ArrowRight: [-40, 0], ArrowUp: [0, 40], ArrowDown: [0, -40],
+      }
+      if (e.key === 'Escape') stepBack()
+      else if (e.key === '+' || e.key === ';') this.rig.zoom(0.8)
+      else if (e.key === '-') this.rig.zoom(1.25)
+      else if (move[e.key] && document.activeElement === document.body) this.rig.rotate(...move[e.key])
+    }, opt)
+  }
+}
+
+// ---- 描画の小道具 -----------------------------------------------------------
+
+function ramp(x: number, a: number, b: number): number {
+  const t = Math.min(1, Math.max(0, (x - a) / (b - a)))
+  return t * t * (3 - 2 * t)
+}
+
+/** 分野の色を白へ寄せた文字色。 */
+function tint(hex: string, white: number): string {
+  const n = parseInt(hex.slice(1), 16)
+  const f = (v: number): number => Math.round(v + (255 - v) * white)
+  return `rgb(${f(n >> 16)},${f((n >> 8) & 255)},${f(n & 255)})`
+}
+
+/** 両端の星に触れない線(星座図の線のように、端を空ける)。 */
+function line(
+  ctx: CanvasRenderingContext2D, a: { x: number; y: number }, b: { x: number; y: number },
+  color: string, alpha: number, width: number, gap: number,
+): void {
+  const dx = b.x - a.x
+  const dy = b.y - a.y
+  const d = Math.hypot(dx, dy)
+  if (d < gap * 2.2) return
+  const k = gap / d
+  ctx.globalAlpha = alpha
+  ctx.strokeStyle = color
+  ctx.lineWidth = width
+  ctx.beginPath()
+  ctx.moveTo(a.x + dx * k, a.y + dy * k)
+  ctx.lineTo(b.x - dx * k, b.y - dy * k)
+  ctx.stroke()
+  ctx.globalAlpha = 1
+}
+
+function ring(ctx: CanvasRenderingContext2D, x: number, y: number, r: number, color: string, alpha: number): void {
+  ctx.globalAlpha = alpha
+  ctx.strokeStyle = color
+  ctx.lineWidth = 1.1
+  ctx.beginPath()
+  ctx.arc(x, y, r, 0, Math.PI * 2)
+  ctx.stroke()
+  ctx.globalAlpha = 1
+}
+
+const sprites = new Map<string, HTMLCanvasElement>()
+
+/** 光る点(色ごとに一度だけ作った画像を伸縮して使う)。 */
+function spark(ctx: CanvasRenderingContext2D, x: number, y: number, r: number, color: string, alpha: number): void {
+  let c = sprites.get(color)
+  if (!c) {
+    c = document.createElement('canvas')
+    c.width = c.height = 64
+    const g = c.getContext('2d') as CanvasRenderingContext2D
+    const f = g.createRadialGradient(32, 32, 0, 32, 32, 32)
+    f.addColorStop(0, '#ffffff')
+    f.addColorStop(0.2, tint(color, 0.75))
+    f.addColorStop(0.32, `${color}99`)
+    f.addColorStop(0.6, `${color}26`)
+    f.addColorStop(1, `${color}00`)
+    g.fillStyle = f
+    g.fillRect(0, 0, 64, 64)
+    sprites.set(color, c)
+  }
+  ctx.globalAlpha = alpha
+  const d = r * 3.4
+  ctx.drawImage(c, x - d, y - d, d * 2, d * 2)
+  ctx.globalAlpha = 1
+}

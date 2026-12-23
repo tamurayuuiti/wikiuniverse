@@ -2,7 +2,7 @@
 
 チェーン: fixtures -> parse -> edges -> dedup -> detect -> subdivide -> metrics ->
 cluster -> categories -> purity(v2) -> build_galaxy_catalog -> layout(global/local/
-並列/recompose) -> export(tiles) -> audit_layout。
+並列/recompose) -> export(atlas) -> audit_layout。
 加えて、移設済みモジュールの単体検証(語幹正規化・flatness/adjacency/medium_local/
 cone 散布・セクタアンカー/rank 成層/ロバスト正規化・包含クランプ回帰 fixture・
 平坦度ドメイン・cp932 コンソール回帰・タイル往復)を同一 BASE 上で実施する。
@@ -846,79 +846,60 @@ def main():
     run_mod("wu.layout.layout_local", "--base", BASE, "--galaxies", "all",
             "--galaxy-tag", "res1_s", "--run", "r_par", "--preview-galaxy", "0")
 
-    # ---- viewer tiles export
-    run_wu("--base", BASE, "run", "publish", "--galaxy-tag", "res1_s",
-           "--run", "r_main")
-    sp = os.path.join(BASE, "spatial")
-    boot = json.load(open(os.path.join(sp, "bootstrap.json"), encoding="utf-8"))
-    assert len(boot["galaxies"]) == G
-    assert len(boot["macros"]) == len(m["macro_id"])   # ALL macro ids (pairs index raw)
-    t0f = os.path.join(sp, "tiles", "gal_000000.bin")
-    assert os.path.exists(t0f)
-    import struct
-    with open(t0f, "rb") as fh:
-        nn, ne, nx = struct.unpack("<III", fh.read(12))
-    assert nn > 0 and os.path.getsize(t0f) == 12 + nn * 12 + ne * 8 + nx * 12
-    assert os.path.exists(os.path.join(sp, "tiles", "gal_000000.json"))
-    assert os.path.exists(os.path.join(sp, "tiles_meta.json"))
-    # tiles_meta totals must equal the per-bin header sums (shadowing
-    # regression: a loop-local cnt_x rebind used to make cross_links report
-    # only the last chunk's one-side count instead of the total)
-    tmeta = json.load(open(os.path.join(sp, "tiles_meta.json"),
-                           encoding="utf-8"))
-    sum_ne = sum_nx = 0
-    for g_t in range(G):
-        bf_t = os.path.join(sp, "tiles", f"gal_{g_t:06d}.bin")
-        if not os.path.exists(bf_t):
-            continue
-        with open(bf_t, "rb") as fh_t:
-            _nn, ne_t, nx_t = struct.unpack("<III", fh_t.read(12))
-        sum_ne += ne_t
-        sum_nx += nx_t
-    assert tmeta["internal_edges"] == sum_ne, (tmeta, sum_ne)
-    assert tmeta["cross_links"] == sum_nx, (tmeta, sum_nx)
-    assert sum_nx > 0, "fixture must exercise cross links for this regression"
+    # ---- viewer atlas export
+    run_wu("--base", BASE, "run", "publish", "audit_atlas",
+           "--galaxy-tag", "res1_s", "--run", "r_main")
+    from wu.atlas.query import Atlas
+    at_dir = os.path.join(BASE, "atlas")
+
+    def universe():
+        with open(os.path.join(at_dir, "universe.json"), encoding="utf-8") as f:
+            return json.load(f)
+    uni = universe()
+    n_art = uni["meta"]["n_articles"]
+    assert len(uni["galaxies"]) == G
+    assert sum(g["n"] for g in uni["galaxies"]) == n_art
+    assert os.path.getsize(os.path.join(at_dir, "stars.bin")) == 8 + 7 * n_art
 
     # ---- macro label overrides: export must prefer hand-curated labels
     #      (empty labels are ignored; removing the file restores defaults)
+    shown = [x["id"] for x in uni["macros"]]
+    over = [{"macro_id": shown[0], "label": "テスト銀河団名"}]
+    over += [{"macro_id": i, "label": ""} for i in shown[1:]]
     with open(os.path.join(final, "macro_label_overrides.json"), "w",
               encoding="utf-8") as f:
-        json.dump({"macros": [{"macro_id": 0, "label": "テスト銀河団名"},
-                              {"macro_id": 1, "label": ""}]}, f, ensure_ascii=False)
+        json.dump({"macros": over}, f, ensure_ascii=False)
     run_wu("--base", BASE, "run", "publish", "--galaxy-tag", "res1_s",
            "--run", "r_main")
-    boot2 = json.load(open(os.path.join(sp, "bootstrap.json"), encoding="utf-8"))
-    assert any(row[5] == "テスト銀河団名" for row in boot2["macros"]), boot2["macros"][:3]
+    lab2 = [x["label"] for x in universe()["macros"]]
+    assert lab2[0] == "テスト銀河団名", lab2
     os.remove(os.path.join(final, "macro_label_overrides.json"))
     run_wu("--base", BASE, "run", "publish", "--galaxy-tag", "res1_s",
            "--run", "r_main")
-    boot3 = json.load(open(os.path.join(sp, "bootstrap.json"), encoding="utf-8"))
-    assert all(row[5] != "テスト銀河団名" for row in boot3["macros"])
+    lab3 = [x["label"] for x in universe()["macros"]]
+    assert lab3 == [x["label"] for x in uni["macros"]]
     # 空 label のオーバーライドは無視される(= 既定導出のまま)
-    assert boot2["macros"][1][5] == boot3["macros"][1][5]
+    assert lab2[1:] == lab3[1:]
 
-    # ---- tile CONTENT round-trip: local idx must map back to the exact global
-    #      undirected internal edges of the galaxy (catches searchsorted-on-
-    #      permutation class bugs)
-    import struct as _st
-    with open(t0f, "rb") as fh:
-        raw = fh.read()
-    nn, ne, nx = _st.unpack("<III", raw[:12])
-    ed = np.frombuffer(raw, offset=12 + nn * 12, count=ne * 2, dtype=np.uint32).reshape(-1, 2)
-    cr = np.frombuffer(raw, offset=12 + nn * 12 + ne * 8, count=nx * 3, dtype=np.uint32).reshape(-1, 3)
+    # ---- link CONTENT round-trip: star ids must map back to the exact
+    #      directed edges and to the galaxy membership (catches
+    #      searchsorted-on-permutation class bugs)
+    at = Atlas(at_dir)
+    ids = np.load(os.path.join(BASE, "parsed", "article_ids.npy"))
+    page = np.load(os.path.join(at_dir, "index", "page_id.npy"))
     memb_s = np.load(os.path.join(BASE, "community", "full", "membership_res1_s.npy"))
-    ord_s = np.argsort(memb_s, kind="stable")
-    st0 = np.searchsorted(memb_s[ord_s], 0, side="left")
-    en0 = np.searchsorted(memb_s[ord_s], 0, side="right")
-    members0 = ord_s[st0:en0]
-    assert ed.max(initial=0) < nn and cr[:, 0].max(initial=0) < nn
-    got = sorted(tuple(sorted((int(members0[a]), int(members0[b])))) for a, b in ed.tolist())
-    Eu = np.fromfile(os.path.join(BASE, "graph", "edges_undirected_unique.bin"),
-                     dtype=np.int32).reshape(-1, 2)
-    in0 = (memb_s[Eu[:, 0]] == 0) & (memb_s[Eu[:, 1]] == 0)
-    exp = sorted(tuple(sorted((int(a), int(b)))) for a, b in Eu[in0].tolist())
-    assert got == exp, f"tile edges mismatch: got={got} exp={exp} members0={members0.tolist()} ed={ed.tolist()}"
-
+    assert np.array_equal(np.sort(page), ids)
+    assert np.array_equal(memb_s[np.searchsorted(ids, page)], at.galaxy)
+    E = np.fromfile(os.path.join(BASE, "graph", "edges_ns0.bin"),
+                    dtype=np.int32).reshape(-1, 2)
+    exp = {(int(a), int(b)) for a, b in E if a != b}
+    got = {(int(page[i]), int(page[j])) for i in range(at.n) for j in at.outs(i)}
+    back = {(int(page[j]), int(page[i])) for i in range(at.n) for j in at.ins(i)}
+    assert got == exp == back, (len(got), len(exp), len(back))
+    # 記事座標も同じ番号で引ける(銀河中心 + 半径 × 相対位置が銀河球の中)
+    title_of = dict(zip(*[pq.read_table(os.path.join(BASE, "parsed", "articles.parquet"))
+                          .to_pydict()[c] for c in ("page_id", "title")]))
+    assert all(at.raw_title(i) == title_of[int(page[i])] for i in range(at.n))
 
     # purity v2 outputs present with new schema
     pur = pq.read_table(os.path.join(dirs.community, "full", "purity_res1_s.parquet")).to_pydict()

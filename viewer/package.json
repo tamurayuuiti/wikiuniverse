@@ -1,14 +1,14 @@
 {
   "name": "wikiuniverse-viewer",
   "private": true,
-  "version": "0.4.0",
+  "version": "0.5.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "test:unit": "tsc tests/hit.test.ts --ignoreConfig --outDir node_modules/.tmp/unit --module esnext --target es2022 --moduleResolution bundler --skipLibCheck && node node_modules/.tmp/unit/tests/hit.test.js"
+    "test:unit": "node --test \"tests/*.test.ts\""
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.0",

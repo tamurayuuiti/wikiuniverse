@@ -6,6 +6,7 @@ derivation and validation are checked here directly (no fixtures, no I/O).
 import os
 import re
 import sys
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -26,13 +27,12 @@ def main():
     assert str(d.community_full) == os.path.join("data", "community", "full")
     assert str(d.final) == os.path.join("data", "final")
     assert str(d.layout) == os.path.join("data", "layout")
-    assert str(d.spatial) == os.path.join("data", "spatial")
-    assert str(d.tiles) == os.path.join("data", "spatial", "tiles")
+    assert str(d.atlas) == os.path.join("data", "atlas")
 
     # ---- absolute base propagates (Colab / external drive usage)
     a = Dirs("/tmp/wudata")
-    assert str(a.tiles) == os.path.join("/tmp/wudata", "spatial", "tiles")
-    assert str(a.layout_run("x")) == os.path.join("/tmp/wudata", "layout", "x")
+    assert a.atlas == Path("/tmp/wudata") / "atlas"
+    assert a.layout_run("x") == Path("/tmp/wudata") / "layout" / "x"
 
     # ---- layout run resolution: explicit name wins, default is the active run
     assert str(d.layout_run("20260926_baseline")) == \
