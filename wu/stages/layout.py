@@ -36,9 +36,12 @@ from ..pipeline.stage import Param, stage
         Param("r_expo", float, 0.5,
               "半径則の指数(n_g/n_M の何乗。0.5=従来 √n・ビット同一 / "
               "1/3=記事体積密度が均等な 3D 整合腕)"),
-        Param("macro_dim", int, 3, "マクロ配置の次元(3=正準、2=実験腕)",
+        Param("macro_mode", str, "affinity",
+              "マクロ配置(affinity=規模補正した親和度=正準 / fr=生リンク数の FR=比較腕)",
+              choices=("affinity", "fr")),
+        Param("macro_dim", int, 3, "マクロ配置の次元(fr 腕のみ。3 / 2)",
               choices=(2, 3)),
-        Param("macro_z_squash", float, 1.0, "マクロ z 圧縮(1.0=正準・焼き込み無し)"),
+        Param("macro_z_squash", float, 1.0, "マクロ z 圧縮(fr 腕のみ。1.0=無し)"),
         Param("macro_w_power", float, 1.0,
               "マクロ FR 引力の重み温度 w^τ(1.0=中立。実測: >1 は意味的近接を悪化させた)"),
         Param("views", int, 24, "射影重なり統計のランダム視点の数"),
@@ -57,7 +60,7 @@ def run_layout_global(ctx) -> None:
     lg_mod.main(Namespace(
         base=str(ctx.dirs.base), run=p["run"] or ctx.shared["run"],
         pack=p["pack"], r_spacing=p["r_spacing"], r_expo=p["r_expo"],
-        macro_dim=p["macro_dim"], macro_z_squash=p["macro_z_squash"],
+        macro_mode=p["macro_mode"], macro_dim=p["macro_dim"], macro_z_squash=p["macro_z_squash"],
         macro_w_power=p["macro_w_power"], views=p["views"], seed=p["seed"],
         pairs=p["pairs"],
         galaxy_tag=p["galaxy_tag"] or ctx.shared["galaxy_tag"]))
