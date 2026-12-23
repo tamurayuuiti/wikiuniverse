@@ -57,7 +57,8 @@ wikiuniverse/
 ├── requirements.txt       # Python 依存(検証バージョン準拠)
 ├── configs/               # 設定(追跡ファイル = 単一の真実源)
 │   ├── canonical.json     #   正式パイプラインの正準パラメータ(shared/defaults/stages)
-│   └── publish.json       #   出版中の正典座標 run 名(ACTIVE_LAYOUT_RUN の真実源)
+│   ├── publish.json       #   出版中の正典座標 run 名(ACTIVE_LAYOUT_RUN の真実源)
+│   └── fields.json        #   分野(銀河団 → 11 分野)と色
 ├── wu/                    # 本体パッケージ(ライブラリ + パイプライン基盤)
 │   ├── paths.py           # ★ データ配置の単一の真実源(Dirs。docstring に data/ ツリー
 │   │                      #   全体・4 分類・run/tag 命名規約。ACTIVE_LAYOUT_RUN は
@@ -74,15 +75,20 @@ wikiuniverse/
 │   │   │                  #   (+ prune = レイアウト用グラフの実験腕)
 │   │   ├── catalog.py     #   purity / catalog(data/final/ 台帳)
 │   │   ├── layout.py      #   layout_global / layout_local(並列ランチャ経由)/ recompose
-│   │   ├── publish.py     #   publish(data/spatial/ への出版)
-│   │   └── audit.py       #   audit_tiles / audit_names / audit_layout(読み取り専用)
+│   │   ├── publish.py     #   publish(data/atlas/ への出版)
+│   │   └── audit.py       #   audit_atlas / audit_names / audit_layout(読み取り専用)
 │   ├── dumpio.py          # ダウンロード(resume/並列)、gz ストリーム、json I/O、now_iso
 │   ├── sqlparse.py        # page/linktarget/redirect のストリーミング解析 → parsed/
 │   ├── xmlparse.py        # pages-articles XML → 本文 [[リンク]] 抽出(body_edges)
 │   ├── catparse.py        # categorylinks → 記事×カテゴリ対(categories)
 │   ├── buildedges.py      # pagelinks → 解決済み ns0 エッジ(ベクトル化 join、チェックポイント)
 │   ├── stats.py           # 全グラフ次数統計・ハブ検出(チャンク bincount)
-│   ├── publish.py         # Viewer 公開面の生成(bootstrap + tiles、SCHEMA_VERSION 付き)
+│   ├── atlas/             # ビューア公開面
+│   │   ├── build.py       #   出版(台帳 + 全記事の星 + 検索・リンク索引、SCHEMA_VERSION 付き)
+│   │   ├── shape.py       #   銀河の形づくり(渦巻・楕円・不規則)
+│   │   ├── naming.py      #   表示名・検索の正規化・「交差点」記事の規則
+│   │   ├── query.py       #   検索・関連記事・航路(HTTP 非依存)
+│   │   └── serve.py       #   ローカル配信サーバ(`python -m wu serve`)
 │   ├── community/         # コミュニティ検出と銀河カタログの実装本体
 │   │   ├── fullgraph.py   #   フルグラフ Leiden(cmd_dedup/detect/subdivide/metrics/
 │   │   │                  #   cluster/export/prune。ステージが参数付きで委譲)
@@ -90,12 +96,13 @@ wikiuniverse/
 │   │   ├── purity.py      #   カテゴリ純度(purity v2)
 │   │   └── catalog.py     #   銀河/マクロ台帳 + 命名キュレーション(data/final/)
 │   ├── layout/            # 座標生成の実装本体
+│   │   ├── macro_affinity.py # 銀河団の配置(規模補正した親和度)
 │   │   ├── layout_global.py # マクロ+銀河の 3D 配置(spill 構造保証・cone 散布)
 │   │   ├── layout_local.py # 銀河内記事座標(モジュール CLI = バッチ/job-spec/preview)
 │   │   ├── parallel.py    #   並列ランチャ(LPT 分割・テレメトリ・走査なしマージ)
 │   │   └── recompose.py   #   記事座標の run 間再構成
 │   ├── audit/             # 読み取り専用監査(再計算なし・書き込みなし)
-│   │   ├── tiles.py       #   公開面の整合
+│   │   ├── atlas.py       #   公開面の整合
 │   │   ├── names.py       #   命名内訳 + ラベルテンプレ
 │   │   └── layout.py      #   座標 run の spill/平坦度/重心配置率
 │   ├── experiments/       # 研究・実験系(canonical チェーン外)
@@ -104,8 +111,8 @@ wikiuniverse/
 │   │   ├── hubsup.py      #   ハブ抑制(次数予算剪定・メガハブ端除外)
 │   │   ├── report.py      #   プロット(matplotlib)+ Markdown レポート
 │   │   └── compare_body_vs_pagelinks.py # 本文次数 vs pagelinks 次数の対比較
-│   └── cli.py             # python -m wu <sub>(stages/plan/run + subset-id/subset-bfs/analyze)
-├── tests/                 # スクリプト式テスト 10 本(ネットワーク不要。synth_data/ は
+│   └── cli.py             # python -m wu <sub>(serve/stages/plan/run + subset-id/subset-bfs/analyze)
+├── tests/                 # スクリプト式テスト 11 本(ネットワーク不要。synth_data/ は
 │                          #   実行時再生成。役割分担は各ファイルの docstring 参照)
 │   ├── fixture.py               # 共有 fixture ビルダー(60 記事の偽ダンプ)
 │   ├── test_pipeline_core.py    # 基盤(レジストリ/設定/runner/manifest/fail-fast)
@@ -113,9 +120,10 @@ wikiuniverse/
 │   ├── test_stages_chain.py     # 正式チェーン 15 段のランナー E2E(fixture → publish)
 │   ├── test_stage_rexpo.py      # 半径則の実験腕(--r-expo: 0.5=従来ビット同一 / 1/3)
 │   ├── test_catalog.py          # 統合スイート(全チェーン + レイアウト/ローカル/並列/
-│   │                            #   監査/タイル往復/cp932 の単体節)
+│   │                            #   監査/リンク往復/cp932 の単体節)
+│   ├── test_atlas.py            # 公開面(出版・検索・関連・航路・HTTP・銀河団の配置)
 │   └── test_synthetic / test_paths / test_bodylinks / test_catlinks / test_subdivide
-├── viewer/                # React+TS+three ビューア(v6「連続宇宙」)
+├── viewer/                # React+TS+three ビューア
 ├── notebooks/poc_colab.ipynb  # Colab 実行版 PoC ノートブック(閲覧用)
 └── results/
     ├── SUMMARY.md         # ★ 評価レポート(最新状態・テーマ別)
@@ -140,7 +148,7 @@ data/
 │                #     追跡下の正典コピーは results/macro_label_overrides.json)
 ├── layout/      # [成果] 座標 run。1 run = 1 ディレクトリ(命名 <YYYYMMDD>_<slug>)
 │   └── <run>/   #   macro/galaxy/article_positions.parquet + layout_meta + preview + shards
-├── spatial/     # [成果=配信] ビューア公開面: bootstrap.json + tiles/(run 名と無縁の固定 URL)
+├── atlas/       # [成果=配信] ビューア公開面: universe.json + stars.bin + index/(サーバ専用)
 └── manifests/   # [中間] ランナーの実行台帳(`wu run` 1 回 = 1 JSON、追加専用。
                  #   ステージ・解決パラメータ・所要時間・バージョン・git 状態の来歴)
 ```
@@ -324,11 +332,12 @@ python -m wu run layout_global --run <RUN>   # pack=0.6 / seed=42 は既定値
 ```
 
 アルゴリズム(階層レイアウト、**正準方針 = 完全 3D**):
-①マクロ配置(既定 `macro_dim=3`)= 3D 球パッキング(macro_pairs 重み付き FR + 球分離緩和、
-重なり ≤2%)。`macro_w_power`(τ)は FR 引力の重み温度(w^τ。1.0=中立、>1 で強いリンクの
-近接を強調)。**hybrid/地図ビューはレイアウトではなく視点パラメータ**: プレビュー/ビューアの
-z-compress スライダー(1.0=純 3D ↔ 0.05=ほぼ地図)が視聴時に z を圧縮する(xy 不変なので
-俯瞰は同一、レイアウト焼き直し不要)。
+①マクロ配置(既定 `macro_mode=affinity`)= **縁の深い分野ほど表面どうしが近い**配置。
+生のリンク数は規模にほぼ比例し、そのまま引力に使うと全銀河団が最大の銀河団へ引かれて
+「近い = 関係が深い」が成り立たない。そこで実リンク数を規模からの期待値で割った親和度に直し、
+その順位から決めた目標距離を応力最小化で解く(`wu/layout/macro_affinity.py`)。続けて球分離緩和
+(重なり ≤2%)。`macro_mode=fr` は従来の重み付き FR(比較腕)で、`macro_dim` / `macro_z_squash` /
+`macro_w_power` はこの腕だけに効く。
 ②マクロ内で銀河を配置: **マクロ内ペアを持つ(連結な)銀河**は重み付き FR(3D)、
 **マクロ内ペアを1本も持たない銀河**(top-K リンクが全てマクロ外 = 外向きの銀河)は
 リンク先の重み付き重心へ配置し(他マクロの隣接 = そのマクロ方向に向けた**決定的な
@@ -347,6 +356,7 @@ z-compress スライダー(1.0=純 3D ↔ 0.05=ほぼ地図)が視聴時に z �
 (top/side/ランダム視点射影の重なり率 = 「地図らしさ」の視点依存性)、
 `galaxy_spill_frac`/`galaxy_spill_count`(3D 包含: 銀河球がマクロ球に収まっているか。
 クランプの無条件適用 + 体積キャップにより構造的に常に 0 — 非ゼロは実装バグ)、
+`macro_affinity_recall_top5`(親和度上位 5 の相手が実際に近い 5 個に入る割合 = マクロ配置の主指標)、
 `galaxy_spill_ids`(spill した銀河 gid の上位 20・超過順 = 監査を待たずに毎 run「誰が」見える)、
 `galaxy_overlap_frac`(マクロ内の銀河球の重なり = 緩和品質、体積重み)、
 `galaxy_flat_mean`/`galaxy_flat_p90`(マクロ毎の銀河点群の PCA 異方性: ≈1=円盤状。
@@ -425,59 +435,60 @@ FR 正規化は **ロバスト**: 重心引き算 + scale=p98 + 外れ値の球�
 
 ## データ出版とビューア
 
-座標 run を公開面(`data/spatial/`)へ出版し、ビューアを起動する:
+座標 run を公開面(`data/atlas/`)へ出版し、ビューアを起動する:
 
 ```bash
-python -m wu run publish --base data    # --run 既定 = 正典 run(configs/publish.json)
-#   銀河団ラベル = rep_titles 先頭 16 文字。data/final/macro_label_overrides.json
-#   (手動キュレーション・任意)があれば非空 label が優先される。キュレーション表の
-#   正典コピーは results/macro_label_overrides.json(data/final/ へコピーして使う)。
-#   テンプレ再生成(見直し用): python -m wu run audit_names --base data
-#       --set audit_names.dump_macro_labels=true
-python -m http.server 8000                           # リポジトリルートで起動(/data を配信)
-
-cd viewer && npm install
-# 別ターミナル(リポジトリルートで http.server 起動済みとして):
-npm run dev        # http://localhost:5173 (vite proxy が /data を :8000 へ)
+python -m wu run body_edges --base data   # 初回のみ(本文リンク。無くても動くが質が落ちる)
+python -m wu run publish --base data      # 約 15 秒。--run 既定 = 正典 run(configs/publish.json)
+cd viewer && npm install && npm run build && cd ..
+python -m wu serve                        # http://127.0.0.1:8000/
 ```
 
-配信の型: 宇宙+銀河ビューは `bootstrap.json` の 1 fetch、記事データはズームインした銀河の
-タイル(`spatial/tiles/gal_XXXXXX.bin` + `.json`)だけを on-demand fetch(「見える範囲だけ
-読む」)。file:// は CORS で不可のため http サーバ必須。出版元 run は bootstrap.json の
-`meta.layout_run` に記録される(URL 契約は run 名と無縁に固定)。
+ビューアを開発するときは `python -m wu serve` を起動したまま、`viewer/` で `npm run dev`
+(http://localhost:5173 。`/atlas` と `/api` は :8000 へ転送される)。
 
-### ビューア v6「連続宇宙」(React+TS+Tailwind+three)
+銀河団ラベルは `data/final/macro_label_overrides.json`(手動キュレーション・任意)の非空 label が
+優先される。正典コピーは `results/macro_label_overrides.json`(`data/final/` へコピーして使う)。
+テンプレ再生成: `python -m wu run audit_names --set audit_names.dump_macro_labels=true`
 
-構成: `src/types/catalog.ts`(データ契約)/ `src/data/`(bootstrap+tileCache)/
-`src/three/`(core+universeLayer+starField+focus+lod+curves+textures、React 非依存)/
-`src/state/`(store+commands)/ `src/ui/`(Hud/InfoPanel/Tooltip)。
-コメントは日本語・である調(ファイルヘッダーに責務/注意)、型 import は `import type`、
-ディレクトリ跨ぎは `@/` エイリアス(実装内のコメントが仕様の実例)。
+### できること
 
-設計の骨格(離散 focus なし、単一連続空間+距離駆動 LOD):
-- **連続性**: 段階切替/フェード/テレポートなし。クリックは全て fly-to(cubic ease、1.35s)、
-  Esc は ego 解除→親マクロ俯瞰→home の連続上昇。
-- **自己相似**: 全階層が同一 px 則 `screenPx = worldR·proj/dist`。塊スプライトは遠景で
-  最小 px clamp により「一点(星)」へ収束し、子は emerge=9px から α 平滑で湧く
-  (resolve=55px で完全出現)。宇宙:銀河団 = 銀河団:銀河 = 銀河:星。
-- **エッジの階層対応**(距離帯のクロスフェード): 遠景=マクロバンドル(α=0.55·smoothstep(700,1700,D))
-  → 中景=銀河バンドル(0.24·smoothstep(120,450,D)) → 近景=銀河内部エッジ(px 則)
-  + **実クロスリンク**(浮上銀河の実記事間アーク。隣接タイルが揃った分だけ進歩的に実位置化、
-  未着分は隣接銀河中心へのビーム) → 記事クリック=ego 網(実リンクのハイライト)。
-- **星の描画**: 次数=光度・色温度(銀河色相基準+青白/暖色の混合)、shader 瞬き(uTime+aPhase)、
-  px サイズ=親塊 px×0.071×次数係数(自己相似)。
-- **ライティング**: 無光源+加算ブレンド+UnrealBloom(strength 0.62)+FogExp2+対数深度バッファ
-  (5 桁スケール対応)。銀河ハブ星・銀河名ラベル(top42、距離 LOD α)・マクロ二層グロー。
-- **カメラ**: OrbitControls 慣性(damping 0.075)、wheel=乗算ドリー(対数ズーム)、
-  銀河クリック=r·5 へ、マクロクリック=r·2.4 へ、検索/ランダム=連続ジャンプ。
-- **タイル契約**(wu/publish.py と固定): bin = header u32×3 + pos f32 n×3 +
-  edges u32 ne×2 + cross u32 nx×3、全配列 rank 順。sidecar json = タイトル(rank 順)。
-  deg はクライアント算出。z スライダはキャッシュタイルの z を in-place 再構成
-  (gz=マクロ z アンカー、zBase=canonical コピー)。
-  タイトル解決は sidecar json(正)→ 浮上エントリ保持の参照(タイルが LRU 追い出し
-  されても hover 名を維持)→ `local#NN`(最後のフォールバック = データ欠落か版ズレの
-  兆候。`python -m wu run audit_tiles` で計測)。点群は geometry が pos を参照保持するため
-  タイル喪失後も描画され続ける → 浮上中銀河は `pinTiles` で追い出しから保護する。
+- **眺める**: 記事 1 つが星 1 つ。1,516,326 の星を常に全部描く。色は 11 の分野、明るさは
+  被リンク数。左下の分野で絞り込める。近づくほど、銀河・記事の名前が現れる。
+- **さがす**(`/` キー): 全記事が対象。リダイレクト(別名)、ひらがな・カタカナ、全角・半角を
+  区別しない。
+- **星座**: 記事を開くと、関連の深い 14 記事が周りに集まる。並ぶ理由(互いに言及・共通の話題)も出る。
+  星を押して渡り歩ける。訪れた記事は「足あと」として残る。
+- **航路**: 2 つの記事を、本文リンクだけでつなぐ道を飛んでたどる。「最短」と、有名な記事を
+  避ける「寄り道」がある。
+- 記事と航路は URL で共有できる。`Esc` で一段引き、ブラウザの「戻る」も効く。
+- 記事の要約と画像は、開いたときに ja.wikipedia.org から取得する(外部通信はこれだけ。
+  取得できなくても他の機能は動く)。
+
+### 公開面の契約(`wu/atlas/build.py` と `viewer/src/data/atlas.ts` で固定)
+
+- **星番号**: 銀河順、銀河内は被リンクの多い順。索引・API・ビューアはすべてこの番号を使う。
+  出版のたびに変わりうるので、URL にはタイトルを使う。
+- `universe.json`: 分野・銀河団・銀河の台帳。`stars.bin`: 全記事の位置(銀河中心からの相対、
+  int16×3)と明るさ(u8)。計 10.6MB で、ブラウザが読むのはこの 2 つだけ。
+- `index/`: リンクの CSR・タイトル・別名ハッシュ(約 720MB)。サーバが mmap し、配信はしない。
+- API(`/api/`): `search` / `article` / `lookup` / `titles` / `route` / `picks`。
+
+### 設計の骨格
+
+- **1 回の描画命令で全部の星を描く**(`src/space/stars.ts`)。遠近で表現を切り替えず、1px 未満の星は
+  大きさの代わりに明るさを落とす。渦巻は絵ではなく、記事の座標そのもの(`wu/atlas/shape.py`)。
+- **白飛びさせない**(`src/space/glow.ts`): 光を足し合わせてから、天体写真と同じ asinh 曲線を
+  明るさにだけ掛ける。密集した場所も分野の色のまま見える。
+- **線は普段描かない**。選んだ記事の実リンクと、星座・航路だけを描く。
+- 年・日付・一覧・識別子の記事は「交差点」として、関連記事・航路・代表記事から外す
+  (検索と閲覧はできる)。
+- 重い環境では、解像度 → 暗い星の数の順に自動で落とす。
+
+構成: `src/data/`(公開面・API・要約の取得)/ `src/space/`(描画エンジン。React 非依存)/
+`src/state/`(状態と操作)/ `src/ui/`(検索・案内・凡例)。コメントは日本語・である調、型 import は
+`import type`、ディレクトリ跨ぎは `@/` エイリアス。検証は `npm run lint`、`npm run test:unit`
+(Node.js 22.18 以降)、`npm run build`。
 
 ## 指標定義(評価レポート共通)
 
