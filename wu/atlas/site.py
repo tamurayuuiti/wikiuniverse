@@ -18,6 +18,10 @@
 #     棚: rel 関連記事   name 記事名   pop 有名な順の検索用の名前
 #         gram 2 文字の組 → pop の小片   abc 五十音(バイト)順の検索用の名前
 #         alias 別名の照合表
+#         two 2 歩先の表。よく知られていてリンクの多い記事(両端に選ばれやすく、探すのに
+#         手間のかかる記事)について、2 歩で行ける記事と、そこへの途中の記事の重みの最小値。
+#         航路の探索で、つながりうる所だけを読むための見積もりに使う。重みは TWO_STEP
+#         刻みの TWO_LEVELS 段階に丸め(切り捨て)、段階ごとに記事の番号を並べる
 #   d/<版>/{out,in}.idx, .<k>.bin   記事のリンク(星番号)。行を圧縮せずに続け、固定長の
 #     ブロックに切ったもの。航路は散らばった短い行を大量に読むので、1 行のために読む
 #     量を最小にする。位置は番号から計算できるので、目次はブロックごとの行数だけで済む。
@@ -47,7 +51,7 @@ from ..paths import Dirs
 from . import naming
 from .query import RELATED, SHARED_CAP, SHARED_MAX, Atlas, _gather
 
-FORMAT = 2
+FORMAT = 3
 FILE_MAX = 8_000_000
 PIECE = 2900          # 小片の、圧縮前のおおよその大きさ
 BLOCK = 512           # リンクのブロックの大きさ(先頭の 2 バイトを含む)
@@ -56,6 +60,8 @@ SITE_MAX = 1_000_000_000   # GitHub Pages の上限
 TOP = 9               # abc の小片ごとに覚える上位の数(検索の表示 8 件 + 1)
 PICKS = 2048
 ALIAS_BITS = 12
+TWO_IN, TWO_OUT = 900, 100   # 2 歩先の表を持つ記事の、被リンク数とリンク数の下限
+TWO_STEP, TWO_LEVELS = 3, 4    # 重みの刻みと段階の数(粗くても、読む量はほとんど増えない)
 POS_CUTS = (65_536, 262_144)   # 以降は POS_STEP 個ずつ
 POS_STEP = 262_144
 DIST = Path(__file__).resolve().parents[2] / "viewer" / "dist-site"
@@ -440,6 +446,49 @@ def _related(root, out, work, jobs, piece, log):
     return shelf.done()
 
 
+# ---- 2 歩先の表 -------------------------------------------------------------
+
+def _init_two(root):
+    _W.update(at=Atlas(root))
+
+
+def two_steps(a: int) -> tuple[np.ndarray, np.ndarray]:
+    """a から 2 歩で行ける記事(昇順)と、途中の記事の重み log2(4 + 被リンク数) の最小値の段階。
+
+    交差点は、途中にも行き先にも使わない。
+    """
+    at = _W["at"]
+    mid = at.outs(a)
+    mid = mid[~at.cross[mid]]
+    to, own = _gather(at.out_ptr, at.out_idx, mid)
+    level = np.minimum(np.log2(4.0 + at.indeg[mid]) // TWO_STEP, TWO_LEVELS - 1).astype(np.uint8)
+    low = np.full(at.n, 255, np.uint8)
+    np.minimum.at(low, to, level[own])
+    low[at.cross] = 255
+    low[a] = 255
+    ids = np.flatnonzero(low < 255)
+    return ids, low[ids]
+
+
+def _encode_two(a: int) -> bytes:
+    ids, low = two_steps(a)
+    levels = [ids[low == k] for k in range(TWO_LEVELS)]
+    return b"".join(varints([len(x)]) + varints(np.diff(x, prepend=0)) for x in levels)
+
+
+def _two(root, out, jobs):
+    """棚の小片 = 記事 1 件。小片の最初の行の番号が、その記事の番号になる。"""
+    at, shelf = Atlas(root), Shelf(out, "two")
+    ids = np.flatnonzero((at.indeg >= TWO_IN) & (at.outdeg >= TWO_OUT) & ~at.cross)
+    ends = np.append(ids[1:], at.n)
+    if len(ids) == 0 or ids[0] > 0:
+        shelf.add(int(ids[0]) if len(ids) else at.n, varints([0] * TWO_LEVELS))   # 表の無い、先頭の記事たち
+    with ProcessPoolExecutor(jobs, initializer=_init_two, initargs=(root,)) as pool:
+        for a, e, b in zip(ids, ends, pool.map(_encode_two, ids.tolist(), chunksize=16)):
+            shelf.add(int(e - a), b)
+    return shelf.done()
+
+
 # ---- 全体 -------------------------------------------------------------------
 
 def copy_app(site: Path) -> bool:
@@ -491,10 +540,11 @@ def main(a) -> None:
         log("リンク・名前・星")
         shelves.append(_related(root, out, work, jobs, piece, log))
         shutil.rmtree(work)
+        shelves.append(_two(root, out, jobs))
         head.write_text(json.dumps({
             "format": FORMAT, "version": version, "generated_at": meta["generated_at"],
             "pos": cuts, "block": block, "shelves": dict(shelves)}, separators=(",", ":")), "utf-8")
-        log("関連記事")
+        log("関連記事・2 歩先の表")
     info, date = json.loads(head.read_text("utf-8")), _dump_date(dirs)
     if info.get("dump_date") != date:
         head.write_text(json.dumps({**info, "dump_date": date}, separators=(",", ":")), "utf-8")

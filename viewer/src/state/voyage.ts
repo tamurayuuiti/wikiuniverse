@@ -8,7 +8,7 @@
 // - 応答は前後しうる。最後の操作だけを反映するため、番号札(ticket)で照合する。
 // - URL には星番号ではなくタイトルを使う(星番号は出版のたびに変わりうる)。
 
-import type { Article, Brief, More, Option, Plan } from '@/data/api'
+import type { Article, Brief, Option, Plan } from '@/data/api'
 import { api } from '@/data/api'
 import { stopsOf, useStore } from './store'
 import type { Mode, RouteScene, State } from './store'
@@ -16,6 +16,8 @@ import type { Mode, RouteScene, State } from './store'
 const TRAIL_MAX = 30
 /** URL が指していて、まだ見つかっていない道。 */
 let wish: string | null = null
+/** 進行中の、別の道さがし。 */
+let quest: AbortController | null = null
 let ticket = 0
 let noticeTimer = 0
 
@@ -144,28 +146,43 @@ export async function choose(id: number): Promise<void> {
   })
 }
 
-/** 後から見つかった道を、一覧に加える(もう見ていない航路なら false で、探すのをやめさせる)。 */
-function extend(plan: Pick<Plan, 'from' | 'to'>): More {
-  return (options, done) => {
-    const { last, scene } = useStore.getState()
-    if (!last || last.plan.from.id !== plan.from.id || last.plan.to.id !== plan.to.id) return false
-    // 番号で選んでいる道をずらさないよう、必ず末尾に足す。
-    const known = last.plan.options
-    const fresh = options.filter(o => !known.some(k => k.key === o.key || sameWay(k, o)))
-    if (!fresh.length && !done) return true
-    const next = { ...last, plan: { ...last.plan, options: [...known, ...fresh], searching: !done } }
-    set(scene === last ? { scene: next, last: next } : { last: next })
-    const at = next.plan.options.findIndex(o => o.key === wish)
-    if (scene === last && last.at < 0 && at > 0) {
-      wish = null
-      pickOption(at)
-    }
-    return true
+/** 後から見つかった道を、見ている航路の一覧に加える。 */
+function extend(options: Option[], others?: Plan['others']): void {
+  const { last, scene } = useStore.getState()
+  if (!last) return
+  // 番号で選んでいる道をずらさないよう、必ず末尾に足す。
+  const known = last.plan.options
+  const fresh = options.filter(o => !known.some(k => k.key === o.key || sameWay(k, o)))
+  const next = { ...last, plan: { ...last.plan, options: [...known, ...fresh], others: others ?? last.plan.others } }
+  set(scene === last ? { scene: next, last: next } : { last: next })
+  const at = next.plan.options.findIndex(o => o.key === wish)
+  if (scene === last && last.at < 0 && at > 0) {
+    wish = null
+    pickOption(at)
   }
 }
 
 const sameWay = (a: Option, b: Option): boolean =>
   a.stops.length === b.stops.length && a.stops.every((s, i) => s.id === b.stops[i].id)
+
+/** 別の道を探して、見つかるたびに一覧へ加える(静的サイト版だけ。読む量が多いので、頼まれてから探す)。 */
+export async function seekOthers(): Promise<void> {
+  const { last } = useStore.getState()
+  if (!last || !api.others || last.plan.others !== 'unasked') return
+  const { from, to, options } = last.plan
+  const mine = quest = new AbortController()
+  extend([], 'seeking')
+  try {
+    const all = await api.others(from.id, to.id, options[0].stops.map(s => s.id), o => extend(o), mine.signal)
+    if (mine.signal.aborted) return
+    extend(all, 'done')
+    if (!all.length) say('別の道は見つかりませんでした')
+  } catch (e) {
+    if (mine.signal.aborted) return
+    extend([], 'unasked') // 見つかった分は残し、もう一度頼めるようにする
+    say(e instanceof Error ? e.message : String(e))
+  }
+}
 
 /** 話題をつたう道を探して選ぶ(静的サイト版だけ。読む量が多いので、頼まれてから探す)。 */
 export function seekNear(): Promise<void> {
@@ -174,8 +191,7 @@ export function seekNear(): Promise<void> {
   const { from, to, options } = last.plan
   return attempt(api.near(from.id, to.id, options.map(o => o.stops.map(s => s.id))), near => {
     if (near) {
-      const now = useStore.getState().last?.plan
-      extend({ from, to })([near], !now?.searching)
+      extend([near])
       const { scene } = useStore.getState()
       // 探している間に同じ道が別の名前で加わっていれば、そちらを選ぶ。
       const at = scene.kind === 'route' ? scene.plan.options.findIndex(o => sameWay(o, near)) : -1
@@ -185,8 +201,9 @@ export function seekNear(): Promise<void> {
 }
 
 function showRoute(found: Plan, pick: number, record: boolean): void {
-  const plan = { ...found, searching: api.near !== undefined }
+  const plan: Plan = { ...found, others: api.others && 'unasked' }
   wish = null
+  quest?.abort()
   showScene({ kind: 'route', plan, pick, at: -1 })
   if (record) writeUrl(routeHash(plan, pick))
 }
@@ -208,7 +225,7 @@ export function openRoute(from: Brief, to: Brief): Promise<void> {
     say('出発地と目的地が同じです')
     return Promise.resolve()
   }
-  return attempt(api.routes(from.id, to.id, extend({ from, to })), options => showRoute({ from, to, options }, 0, true))
+  return attempt(api.routes(from.id, to.id), options => showRoute({ from, to, options }, 0, true))
 }
 
 /** タイトルの組から航路を引く(最初の画面の提案)。 */
@@ -218,7 +235,7 @@ export function openPair(from: string, to: string): Promise<void> {
 
 async function planOf(a: string, b: string): Promise<Plan> {
   const [from, to] = await Promise.all([api.lookup(a), api.lookup(b)])
-  return { from, to, options: await api.routes(from.id, to.id, extend({ from, to })) }
+  return { from, to, options: await api.routes(from.id, to.id) }
 }
 
 /** いまの両端の航路へ戻る(見ていた駅から)。まだ引けていなければ引き直す。 */
@@ -287,7 +304,7 @@ export function surprise(): Promise<void> {
   if (useStore.getState().mode === 'map') {
     return attempt(api.picks(1).then(([one]) => api.article(one.id)), a => showArticle(a, true))
   }
-  const work = api.picks(2, true).then(async ([from, to]) => ({ from, to, options: await api.routes(from.id, to.id, extend({ from, to })) }))
+  const work = api.picks(2, true).then(async ([from, to]) => ({ from, to, options: await api.routes(from.id, to.id) }))
   return attempt(work, p => showRoute(p, 0, true))
 }
 
@@ -298,13 +315,27 @@ export function followUrl(): Promise<void> {
   const to = q.get('to')
   const a = q.get('a')
   if (from && to) {
+    const via = q.get('via')
+    // 寄り道から戻ったときは、頼んで見つけた道もそのまま見せる。
+    const { last } = useStore.getState()
+    if (last?.plan.from.title === from && last.plan.to.title === to) {
+      const pick = via ? last.plan.options.findIndex(o => o.key === via) : 0
+      if (pick >= 0) {
+        ticket++
+        set({ busy: false })
+        showScene({ ...last, pick, at: -1 })
+        return Promise.resolve()
+      }
+    }
     return attempt(planOf(from, to), p => {
-      const via = q.get('via')
       const at = p.options.findIndex(o => o.key === via)
       showRoute(p, Math.max(0, at), false)
       if (at >= 0 || !via) return
       if (via === 'near' && api.near) void seekNear()
-      else wish = via
+      else {
+        wish = via
+        void seekOthers()
+      }
     })
   }
   if (a) {

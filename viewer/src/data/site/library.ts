@@ -13,7 +13,7 @@ import type { Place } from './graph.ts'
 import { Names } from './names.ts'
 import type { Found } from './names.ts'
 import { Hops, Router } from './route.ts'
-import type { Rule } from './route.ts'
+import type { Rule, Two } from './route.ts'
 import { Shelf } from './shelf.ts'
 import type { Read } from './shelf.ts'
 
@@ -35,6 +35,8 @@ const LINKS = 150
 const STOP_LINKS = 60
 const ALTERNATIVES = 2
 const QUIET_CAPS = [150, 600, 5000]
+const TWO_STEP = 3
+const TWO_LEVELS = 4
 
 type Picks = Record<'any' | 'known', [id: number, title: string, galaxy: number][]>
 
@@ -63,6 +65,20 @@ const has = (sorted: Int32Array, v: number): boolean => {
   return sorted[lo] === v
 }
 
+/** 重みの段階ごとに、記事の番号が並ぶ(wu/atlas/site.py の _encode_two)。空なら、表を持たない記事。 */
+function parseTwo(b: Uint8Array): Two | null {
+  const v = new Varints(b)
+  const ids: number[] = []
+  const low: number[] = []
+  for (let k = 0; k < TWO_LEVELS; k++) {
+    for (let n = v.next(), x = 0; n > 0; n--) {
+      ids.push(x += v.next())
+      low.push(k * TWO_STEP)
+    }
+  }
+  return ids.length ? { ids, low } : null
+}
+
 const same = (a: number[], b: number[]): boolean => a.length === b.length && a.every((v, i) => v === b[i])
 
 export class Library {
@@ -71,6 +87,7 @@ export class Library {
   private readonly names: Names
   private readonly router: Router
   private readonly rel: Shelf<{ b: Uint8Array; rows: number }>
+  private readonly two: Shelf<Two | null>
   private hops: Promise<Hops> | null = null
   private pool: Promise<Picks> | null = null
 
@@ -78,7 +95,8 @@ export class Library {
     this.read = read
     this.g = new Graph(read, head.shelves, head.block, places, indeg, cross)
     this.names = new Names(this.g, read, head.shelves)
-    this.router = new Router(this.g)
+    this.router = new Router(this.g, id => this.twoSteps(id))
+    this.two = new Shelf(read, 'two', head.shelves.two, parseTwo)
     this.rel = new Shelf(read, 'rel', head.shelves.rel, (b, _first, rows) => ({ b, rows }))
   }
 
@@ -211,27 +229,35 @@ export class Library {
 
   // ---- 航路 ------------------------------------------------------------------
 
-  /** 最短・別の道・有名な記事を通らない道。見つかるたびに、そこまでの一覧を渡す。 */
-  async routes(a: number, b: number, found: (o: Option[]) => void = () => {}, live: () => void = () => {}): Promise<Option[]> {
+  /** 最短の道だけの一覧。 */
+  async routes(a: number, b: number, live: () => void = () => {}): Promise<Option[]> {
     this.check(a)
     this.check(b)
     if (a === b) throw new Error('出発地と目的地が同じです')
-    let avoid = true
-    let first = await this.router.find(a, b, { avoid }, live)
-    if (!first) { // 交差点を避けると道が無い
-      avoid = false
-      first = await this.router.find(a, b, { avoid }, live)
-      if (!first) throw new Error('リンクをたどって行ける道がありません')
-    }
+    const first = await this.router.find(a, b, { avoid: true }, live)
+      ?? await this.router.find(a, b, { avoid: false }, live) // 交差点を避けると道が無い
+    if (!first) throw new Error('リンクをたどって行ける道がありません')
+    return [{ key: 'short', stops: await this.stops(first) }]
+  }
+
+  /** 交差点を避けられるか(避けると道が無いときだけ、最短の道が交差点を通る)。 */
+  private avoidable(paths: number[][]): boolean {
+    return !paths.some(p => p.slice(1, -1).some(v => this.g.isCross(v)))
+  }
+
+  /** 別の道・有名な記事を通らない道(first = 最短の道は含めない)。見つかるたびに、そこまでの一覧を渡す。 */
+  async others(
+    a: number, b: number, first: number[], found: (o: Option[]) => void = () => {}, live: () => void = () => {},
+  ): Promise<Option[]> {
+    const avoid = this.avoidable([first])
     const options: Option[] = []
-    const paths: number[][] = []
+    const paths = [first]
     const add = async (key: string, path: number[]): Promise<void> => {
       if (paths.some(p => same(p, path))) return
       paths.push(path)
       options.push({ key, stops: await this.stops(path) })
       found([...options])
     }
-    await add('short', first)
     const banned = new Set<number>()
     for (let k = 1, last = first; k <= ALTERNATIVES; k++) {
       for (const v of last.slice(1, -1)) banned.add(v)
@@ -257,9 +283,15 @@ export class Library {
       this.hops = null
       throw e
     })
-    const avoid = !known.some(p => p.slice(1, -1).some(v => this.g.isCross(v)))
-    const path = await this.router.near(a, b, avoid, known, await this.hops, live)
+    const path = await this.router.near(a, b, this.avoidable(known), known, await this.hops, live)
     return path && { key: 'near', stops: await this.stops(path) }
+  }
+
+  /** 2 歩先の表。持っていない記事なら null。 */
+  private async twoSteps(id: number): Promise<Two | null> {
+    await this.two.open()
+    if (this.two.firstRow(this.two.pieceOf(id)) !== id) return null
+    return (await this.two.rows([id]))(id)[0]
   }
 
   private parseHops(x: Uint8Array): Hops {

@@ -7,7 +7,7 @@
 // - 届くのは位置の上位バイトだけで、下位バイトは近くで見る銀河の分を後から読む
 //   (いつ読むかは、画面上のずれを見て space/engine.ts が決める)。
 
-import type { Api, Article, Option } from '../api.ts'
+import type { Api, Article } from '../api.ts'
 import { SCHEMA_VERSION, UNPLACED, byBrightness, galaxyOf } from '../atlas.ts'
 import type { Atlas, Galaxy, Universe } from '../atlas.ts'
 import { inflate } from './codec.ts'
@@ -17,7 +17,7 @@ import { get, reader } from './net.ts'
 import type { Read } from './shelf.ts'
 import type { Answer, Ask, Method } from './worker.ts'
 
-const FORMAT = 2
+const FORMAT = 3
 /** 間の星がこの数までの銀河は、間も含めて 1 回で読む。 */
 const FINE_GAP = 1000
 const RETRY_MS = 10_000
@@ -179,30 +179,7 @@ export const siteApi: Api = {
   titles: galaxy => ask('titles', [galaxy]),
   brief: id => ask('brief', [id]),
   picks: (n, known = false) => ask('picks', [n, known]),
-  routes: (from, to, more = () => false) => new Promise((resolve, reject) => {
-    // 最短の道が見つかったら返し、残りの道は見つかるたびに more へ渡す。
-    const ctl = new AbortController()
-    let found: Option[] = []
-    const give = (o: Option[], done: boolean): void => {
-      const first = found.length === 0
-      found = o
-      if (first) resolve(o)
-      if ((!first || done) && !more(o, done)) ctl.abort()
-    }
-    // 受け取った側が最短の道を画面に出してから、次を渡す。
-    let turn: Promise<unknown> = placed
-    const queue = (o: Option[], done: boolean): void => {
-      turn = turn.then(() => new Promise(go => setTimeout(go))).then(() => give(o, done))
-      turn.catch(reject)
-    }
-    ask<Option[]>('routes', [from, to], ctl.signal, o => queue(o, false)).then(
-      o => queue(o, true),
-      (e: unknown) => {
-        if (ctl.signal.aborted) return
-        // 途中で通信が切れても、見つかった分の道は使える。
-        turn = turn.then(() => (found.length ? give(found, true) : reject(e as Error)), reject)
-      },
-    )
-  }),
+  routes: (from, to) => located(ask('routes', [from, to])),
+  others: (from, to, first, found, signal) => ask('others', [from, to, first], signal, found),
   near: (from, to, known) => located(ask('near', [from, to, known])),
 }

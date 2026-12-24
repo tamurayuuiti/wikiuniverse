@@ -18,10 +18,11 @@ const head = JSON.parse(await readFile(join(site, 'site.json'), 'utf8'))
 const root = join(site, 'd', head.version)
 const answers = JSON.parse(await readFile(file, 'utf8'))
 
-const used = { asks: 0, bytes: 0 }
+const used = { asks: 0, bytes: 0, two: 0 }
 const read = async (name, from, to) => {
   if (from === undefined) return new Uint8Array(await readFile(join(root, name)))
   used.asks++
+  if (name.startsWith('two.')) used.two++
   used.bytes += to - from
   const f = await open(join(root, name))
   try {
@@ -38,7 +39,7 @@ const indeg = parseIndeg(await inflate(await read('indeg.bin')), n)
 const cross = await inflate(await read('cross.bin'))
 const fresh = () => new Library(read, head, universe.galaxies.map(g => ({ ...g, macro: g.macro })), indeg, cross)
 const lib = fresh()
-const { router } = lib as unknown as { router: { cost(p: number[]): number; leaps(p: number[]): number } }
+const { router } = lib as unknown as { router: { worth: number; cost(p: number[]): number; leaps(p: number[]): number } }
 
 const mid = xs => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)] ?? 0
 const report = (label, runs) => console.log(
@@ -88,15 +89,30 @@ await each('関連記事', answers.article, async want => {
 
 const ids = o => o.stops.map(s => s.id)
 const better = { near: 0, same: 0 }
-const nearRuns: { asks: number; bytes: number; ms: number }[] = []
-await each('航路', answers.routes, async ([a, b, want]) => {
-  const partial: number[] = []
-  const got = await lib.routes(a, b, o => partial.push(o.length)).catch(e => {
+type Run = { asks: number; bytes: number; ms: number }
+const nearRuns: Run[] = []
+const otherRuns: Run[] = []
+async function timed<T>(runs: Run[], work: () => Promise<T>): Promise<T> {
+  const before = { ...used }
+  const t = performance.now()
+  const v = await work()
+  runs.push({ asks: used.asks - before.asks, bytes: used.bytes - before.bytes, ms: performance.now() - t })
+  return v
+}
+const firstRuns: Run[] = []
+await each('航路(すべて)', answers.routes, async ([a, b, want]) => {
+  // 2 歩先の表を必ず使う場合と、手間を見て決める場合(小さな宇宙では使わない)の両方を試す。
+  router.worth = router.worth ? 0 : 100
+  const first = await timed(firstRuns, () => lib.routes(a, b)).catch(e => {
     if (want.length) throw e
     return []
   })
-  if (!want.length) return assert.equal(got.length, 0)
-  assert.deepEqual(partial, got.map((_, i) => i + 1))
+  if (!want.length) return assert.equal(first.length, 0)
+  assert.deepEqual(first.map(o => o.key), ['short'])
+  const partial: number[] = []
+  const others = await timed(otherRuns, () => lib.others(a, b, ids(first[0]), o => partial.push(o.length)))
+  assert.deepEqual(partial, others.map((_, i) => i + 1))
+  const got = [...first, ...others]
   const near = want.find(o => o.key === 'near')
   const show = `${want[0].stops[0].title} → ${want[0].stops.at(-1).title}`
   for (const key of ['short', 'alt1', 'alt2', 'quiet']) {
@@ -112,10 +128,7 @@ await each('航路', answers.routes, async ([a, b, want]) => {
     assert.ok(Math.abs(router.cost(ids(g)) - router.cost(ids(w))) < 1e-6, `${show}: ${key} の重み`)
     if (ids(g).join() === ids(w).join()) assert.deepEqual(g, w)
   }
-  const before = { ...used }
-  const t = performance.now()
-  const mine = await lib.near(a, b, got.map(ids))
-  nearRuns.push({ asks: used.asks - before.asks, bytes: used.bytes - before.bytes, ms: performance.now() - t })
+  const mine = await timed(nearRuns, () => lib.near(a, b, got.map(ids)))
   const leaps = (o: { key: string }[]) => Math.min(...o.map(ids).filter(p => p.length > 2).map(p => router.leaps(p)))
   const x = leaps(mine ? [...got, mine] : got)
   const y = leaps(near ? [...want, near] : want)
@@ -123,5 +136,9 @@ await each('航路', answers.routes, async ([a, b, want]) => {
   if (mine) assert.equal(new Set(ids(mine)).size, mine.stops.length)
   better[x < y - 1e-6 ? 'near' : 'same']++
 })
+assert.ok(used.two > 0, '2 歩先の表を使う航路が 1 件も無い')
+console.log(`2 歩先の表を読んだ回数: ${used.two}`)
+report('最短の道', firstRuns)
+report('別の道', otherRuns)
 report('話題をつたう道', nearRuns)
 console.log(`話題をつたう道: サーバと同じ良さ ${better.same} / サーバより良い ${better.near}`)

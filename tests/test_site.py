@@ -1,7 +1,8 @@
 """静的サイト用データ(wu/atlas/site.py)の単体テスト。
 
 乱数で作った中くらいの宇宙(1,500 記事)を小さな小片に分けて書き出し、
-  1. 関連記事の選び方が、サーバの計算(query.Atlas)と一致すること
+  1. 関連記事の選び方が、サーバの計算(query.Atlas)と一致すること。2 歩先の表が、
+     リンクを 1 本ずつたどった結果と一致すること
   2. ブラウザ側の読み手(viewer/src/data/site/)が、検索・別名・関連記事・航路で
      サーバと同じ答えを出すこと(Node.js があるときだけ。無ければその旨を表示)
   3. 確認用の配信が、ファイルの一部だけの要求に正しく応えること
@@ -137,6 +138,23 @@ def check_related(d, at):
     site._W.clear()
 
 
+def check_two(d, at):
+    """2 歩先の表が、1 本ずつたどった結果と一致する。"""
+    site._init_two(d.atlas)
+    weight = np.log2(4.0 + at.indeg)
+    for a in range(0, N, 7):
+        want = {}
+        for u in at.outs(a):
+            for v in at.outs(int(u)) if not at.cross[u] else []:
+                if v != a and not at.cross[v]:
+                    want[int(v)] = min(want.get(int(v), 99.0), weight[u])
+        ids, low = site.two_steps(a)
+        assert ids.tolist() == sorted(want), a
+        for v, k in zip(ids.tolist(), low.tolist()):
+            assert k == min(int(want[v] // site.TWO_STEP), site.TWO_LEVELS - 1), (a, v)
+    site._W.clear()
+
+
 def check_stars(d, H):
     """2 つに分けた星の位置(上位・下位バイト)を合わせると、元の位置に戻る。"""
     out = d.site / "d" / H["version"]
@@ -174,6 +192,8 @@ def main():
     d = write_world()
     at = Atlas(d.atlas)
     check_related(d, at)
+    check_two(d, at)
+    site.TWO_IN, site.TWO_OUT = 3, 5      # 小さな宇宙でも、2 歩先の表を持つ記事を作る
     args = Namespace(base=BASE, jobs=2, force=False, piece=60, block=40)
     site.main(args)
     head = d.site / "site.json"

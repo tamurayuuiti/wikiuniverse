@@ -17,9 +17,9 @@ export class Links {
     return this.blocks.open()
   }
 
-  /** id のリンクを読むと増える通信量(seen は同じ見積もりの中で使い回す)。 */
-  cost(id: number, seen: Set<number>): number {
-    return this.blocks.cost(id, seen)
+  /** 読む記事を足していったときの手間の合計を返す係(単位は shelf.ts の Blocks.tally)。 */
+  tally(): (id: number) => number {
+    return this.blocks.tally()
   }
 
   /** nodes のリンク先(in ならリンク元)を読み、引き方を返す。 */
