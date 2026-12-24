@@ -22,6 +22,8 @@ export interface Head {
   version: string
   /** 星の位置の区切り(明るい順の何番目までか)。 */
   pos: number[]
+  /** リンクのブロックの大きさ。 */
+  block: number
   shelves: Record<string, number[]>
 }
 
@@ -72,7 +74,7 @@ export class Library {
 
   constructor(read: Read, head: Head, places: Place[], indeg: Int32Array, cross: Uint8Array) {
     this.read = read
-    this.g = new Graph(read, head.shelves, places, indeg, cross)
+    this.g = new Graph(read, head.shelves, head.block, places, indeg, cross)
     this.names = new Names(this.g, read, head.shelves)
     this.router = new Router(this.g)
     this.rel = new Shelf(read, 'rel', head.shelves.rel, (b, _first, rows) => ({ b, rows }))

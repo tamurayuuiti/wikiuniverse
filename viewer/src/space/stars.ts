@@ -87,6 +87,8 @@ export class Stars {
   private readonly total: number
   private shown: number
   private fraction = 1
+  /** 全部の星の位置を GPU へ送り直す必要があるか。 */
+  private whole = true
 
   constructor(a: Atlas) {
     const n = a.mag.length
@@ -96,7 +98,11 @@ export class Stars {
     const gal = new Uint16Array(n)
     a.galaxies.forEach((g, i) => gal.fill(i, g.start, g.start + g.n))
     const geo = new THREE.BufferGeometry()
-    geo.setAttribute('aLocal', new THREE.BufferAttribute(a.local, 3, true))
+    const local = new THREE.BufferAttribute(a.local, 3, true)
+    local.onUpload(() => {
+      this.whole = false
+    })
+    geo.setAttribute('aLocal', local)
     geo.setAttribute('aGal', new THREE.BufferAttribute(gal, 1, false))
     geo.setAttribute('aMag', new THREE.BufferAttribute(a.mag, 1, true))
     geo.setIndex(new THREE.BufferAttribute(byBrightness(a.mag), 1))
@@ -167,8 +173,18 @@ export class Stars {
   /** 明るい順に shown 個まで場所が届いた。 */
   setShown(shown: number): void {
     this.shown = shown
-    this.geo.getAttribute('aLocal').needsUpdate = true
+    const local = this.geo.getAttribute('aLocal') as THREE.BufferAttribute
+    this.whole = true
+    local.clearUpdateRanges()
+    local.needsUpdate = true
     this.setFraction(this.fraction)
+  }
+
+  /** 記事 start から n 個の位置が細かくなった。 */
+  refined(start: number, n: number): void {
+    const local = this.geo.getAttribute('aLocal') as THREE.BufferAttribute
+    if (!this.whole) local.addUpdateRange(start * 3, n * 3)
+    local.needsUpdate = true
   }
 
   update(time: number, dt: number, proj: number, dpr: number, gain: number): void {

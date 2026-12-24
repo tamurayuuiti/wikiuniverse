@@ -3,9 +3,9 @@
 
 import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
-import { UNPLACED, byBrightness } from '../src/data/atlas.ts'
+import { COARSE, UNPLACED, byBrightness } from '../src/data/atlas.ts'
 import { Varints, compareBytes, encode, hash64 } from '../src/data/site/codec.ts'
-import { placeStars } from '../src/data/site/client.ts'
+import { placeStars, refineStars } from '../src/data/site/client.ts'
 import { normalize } from '../src/data/site/names.ts'
 import { reader } from '../src/data/site/net.ts'
 
@@ -42,9 +42,13 @@ test('星の位置: 明るい順に届いた分だけが置かれ、残りは未
   const order = byBrightness(Uint8Array.from([10, 200, 50]))
   assert.deepEqual([...order], [1, 2, 0])
   const local = new Int16Array(9).fill(UNPLACED)
-  // 2 個分: (-32767, 0, 1) と (258, -1, 32767)。上位バイト x,x,y,y,z,z → 下位バイト
-  placeStars(local, order, 0, Uint8Array.from([0x80, 1, 0, 0xff, 0, 0x7f, 1, 2, 0, 0xff, 1, 0xff]))
-  assert.deepEqual([...local], [UNPLACED, UNPLACED, UNPLACED, -32767, 0, 1, 258, -1, 32767])
+  // 2 個分: (-32767, 0, 1) と (258, -1, 32767) の上位バイトを x,x,y,y,z,z の順で
+  placeStars(local, order, 0, Uint8Array.from([0x80, 1, 0, 0xff, 0, 0x7f]))
+  assert.deepEqual([...local], [UNPLACED, UNPLACED, UNPLACED, -32640, 128, 128, 384, -128, 32640])
+  for (const [i, x] of [-32767, 0, 1, 258, -1, 32767].entries()) assert.ok(Math.abs(local[3 + i] - x) <= COARSE * 32767)
+  // 下位バイトが届くと、元の位置に一致する
+  refineStars(local, 1, Uint8Array.from([1, 0, 1, 2, 0xff, 0xff]))
+  assert.deepEqual([...local.slice(3)], [-32767, 0, 1, 258, -1, 32767])
 })
 
 test('通信: 要る範囲だけを読む', async () => {

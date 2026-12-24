@@ -211,11 +211,8 @@ export class Router {
     const ids = [...w.front].sort((p, q) => w.cost[p] - w.cost[q] || p - q)
     const bytes = new Float64Array(ids.length + 1)
     const seen = new Set<number>()
-    const { shelf } = w.links
     ids.forEach((v, i) => {
-      const p = shelf.pieceOf(v)
-      bytes[i + 1] = bytes[i] + (seen.has(p) ? 0 : shelf.cost(p))
-      seen.add(p)
+      bytes[i + 1] = bytes[i] + w.links.cost(v, seen)
     })
     return { ids, cost: Float64Array.from(ids, v => w.cost[v]), bytes }
   }
@@ -265,8 +262,8 @@ export class Router {
         const pick = L.id.map((_, i) => i)
           .filter(i => L.id[i] !== s.end && bound(i) < best)
           .sort((i, j) => bound(i) - bound(j)).slice(0, BEAM)
-        const pieces = new Set(pick.map(i => s.links.shelf.pieceOf(L.id[i])))
-        return pick.length ? { s, L, pick, bytes: [...pieces].reduce((x, p) => x + s.links.shelf.cost(p), 0) } : null
+        const seen = new Set<number>()
+        return pick.length ? { s, L, pick, bytes: pick.reduce((x, i) => x + s.links.cost(L.id[i], seen), 0) } : null
       }).filter(p => p !== null)
       if (!plans.length) return path
       const { s, L, pick } = plans.reduce((p, q) => (q.bytes < p.bytes ? q : p))

@@ -68,7 +68,7 @@ data/
 ├── layout/      # [成果] 座標 run 別ディレクトリ(命名 <YYYYMMDD>_<slug>、§6)
 │   └── <run>/   #   macro/galaxy/article_positions + layout_meta + preview + shards(キャッシュ)
 ├── atlas/       # [成果=配信] ビューア公開面(universe.json + stars.bin + index/)
-└── site/        # [中間] 静的サイト(README「静的サイト版」。約 315 MB、再生成可)
+└── site/        # [中間] 静的サイト(README「静的サイト版」。約 345 MB、再生成可)
 ```
 
 - パスを触る改修は `wu/paths.py` の `Dirs` クラスと成果物レジストリ
