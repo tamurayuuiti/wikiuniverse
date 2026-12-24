@@ -151,8 +151,8 @@ def cmd_run(a):
 
 def cmd_serve(a):
     """ビューアと API をローカルで配信する。"""
-    from .atlas.serve import main as serve
-    serve(a)
+    from .atlas import serve
+    (serve.main_site if a.site else serve.main)(a)
 
 
 def main():
@@ -195,6 +195,8 @@ def main():
     p = sub.add_parser("serve", help="ビューアと API の配信(ローカル)")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--site", action="store_true",
+                   help="静的サイト(data/site/)を公開先と同じ条件で配信して確かめる")
     p.set_defaults(fn=cmd_serve)
 
     # ---- パイプライン基盤(stages/plan/run)。ステージ契約は wu/stages/ 参照 ----

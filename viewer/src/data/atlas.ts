@@ -52,11 +52,18 @@ export interface Universe {
   galaxies: Galaxy[]
 }
 
+/** まだ場所の届いていない星の印(local の値。実際の位置は ±32767 に収まる)。 */
+export const UNPLACED = -32768
+
 export interface Atlas extends Universe {
   /** 銀河中心からの相対位置(半径で割り 32767 倍)。 */
   local: Int16Array
   mag: Uint8Array
+  /** 星が明るい順に少しずつ届くとき、届いた数を知らせる先を決める。 */
+  onPlaced?: (tell: (shown: number) => void) => void
 }
+
+export const isPlaced = (a: Atlas, id: number): boolean => a.local[id * 3] !== UNPLACED
 
 /** stars.bin を検証して配列へ分ける。 */
 export function decodeStars(buf: ArrayBuffer, n: number): { local: Int16Array; mag: Uint8Array } {

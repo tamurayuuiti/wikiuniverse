@@ -195,6 +195,8 @@ define("atlas.index", "検索・リンクの索引ディレクトリ(wu serve �
        "delivery", lambda d, p: d.atlas / "index")
 define("atlas.meta", "出版の集計メタ(件数・品質・契約バージョン)",
        "delivery", lambda d, p: d.atlas / "atlas_meta.json")
+define("site.head", "静的サイト(サーバ無しで動く公開物。data/site/ をそのまま置く)",
+       "delivery", lambda d, p: d.site / "site.json")
 
 # ---- 原始データ(Wikipedia ダンプ。再取得可能 = raw 分類)----
 for _k, _fn in (("page", "jawiki-latest-page.sql.gz"),

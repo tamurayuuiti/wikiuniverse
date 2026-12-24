@@ -1,9 +1,12 @@
 // src/data/api.ts
-// 問い合わせ API(python -m wu serve)の型と呼び出し。
+// 問い合わせの型と呼び出し。答えるのは python -m wu serve か、静的サイト版では
+// ブラウザの中の計算(data/site/)。画面はどちらでも同じ api を使う。
 //
 // 注意:
 // - 記事はすべて星番号(id)で受け渡しする。星番号は出版のたびに変わりうるため、
 //   URL など長く残る場所にはタイトルを使い、lookup で解決する。
+
+import { siteApi } from './site/client'
 
 export interface Brief {
   id: number
@@ -51,6 +54,27 @@ export interface Plan {
   from: Brief
   to: Brief
   options: Option[]
+  /** ほかの道をまだ探しているか(静的サイト版だけ)。 */
+  searching?: boolean
+}
+
+export type More = (options: Option[], done: boolean) => boolean
+
+export interface Api {
+  /** early には、答えがそろう前に分かっている分を渡す(静的サイト版だけ)。 */
+  search: (q: string, signal?: AbortSignal, early?: (hits: SearchHit[]) => void) => Promise<SearchHit[]>
+  article: (id: number) => Promise<Article>
+  lookup: (title: string) => Promise<Brief>
+  titles: (galaxy: number) => Promise<string[]>
+  brief: (id: number) => Promise<Brief>
+  /**
+   * 道の一覧。静的サイト版では最短の道だけを先に返し、残りは見つかるたびに more へ
+   * 一覧を渡す(done = 探し終えた。more が false を返したら、そこで探すのをやめる)。
+   */
+  routes: (from: number, to: number, more?: More) => Promise<Option[]>
+  /** 話題をつたう道を探す。known より良い道が無ければ null。サーバは routes で一緒に返す。 */
+  near?: (from: number, to: number, known: number[][]) => Promise<Option | null>
+  picks: (n: number, known?: boolean) => Promise<Brief[]>
 }
 
 async function call<T>(path: string, params: Record<string, string | number>, signal?: AbortSignal): Promise<T> {
@@ -63,12 +87,14 @@ async function call<T>(path: string, params: Record<string, string | number>, si
   return (await res.json()) as T
 }
 
-export const api = {
-  search: (q: string, signal?: AbortSignal) => call<SearchHit[]>('search', { q, limit: 8 }, signal),
-  article: (id: number) => call<Article>('article', { id }),
-  lookup: (title: string) => call<Brief>('lookup', { title }),
-  titles: (galaxy: number) => call<string[]>('titles', { galaxy }),
-  brief: (id: number) => call<Brief>('brief', { id }),
-  routes: (from: number, to: number) => call<Option[]>('routes', { from, to }),
-  picks: (n: number, known = false) => call<Brief[]>('picks', { n, known: known ? 1 : 0 }),
+const serverApi: Api = {
+  search: (q, signal) => call('search', { q, limit: 8 }, signal),
+  article: id => call('article', { id }),
+  lookup: title => call('lookup', { title }),
+  titles: galaxy => call('titles', { galaxy }),
+  brief: id => call('brief', { id }),
+  routes: (from, to) => call('routes', { from, to }),
+  picks: (n, known = false) => call('picks', { n, known: known ? 1 : 0 }),
 }
+
+export const api: Api = import.meta.env.MODE === 'site' ? siteApi : serverApi

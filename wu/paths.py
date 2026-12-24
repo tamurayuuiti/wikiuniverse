@@ -19,6 +19,7 @@
         <run>/      銀河/マクロ/記事の座標 + meta + プレビュー
       atlas/        出版されたビューア公開面          製品(`wu serve` が配信する)
         index/      検索・リンクの索引(mmap 用)      サーバだけが読む
+      site/         静的サイト(サーバ不要の公開物)  中間(atlas/ と viewer から再生成できる)
       manifests/    ランナーの実行台帳                中間(追加専用。`wu run` 1 回毎に
                     1 JSON: ステージ・解決パラメータ・所要時間・バージョン・
                     git スタンプ。削除可能でデータに影響しない)
@@ -31,7 +32,7 @@
 
 成果物の分類(削除可否の判断に使う):
     raw          dump/                             再ダウンロード可能な入力
-    intermediate parsed/, graph/, subsets/,        上流から機械的に再構築可能
+    intermediate parsed/, graph/, subsets/, site/  上流から機械的に再構築可能
                  local_prep/                       (local_prep は全レイアウト run の
                                                     共有: `layout_local --prep` で再構築)
     product      community/, final/, layout/<run>/*.parquet, atlas/
@@ -100,6 +101,7 @@ class Dirs:
         self.final = self.base / "final"
         self.layout = self.base / "layout"
         self.atlas = self.base / "atlas"
+        self.site = self.base / "site"
         # 実行台帳(pipeline runner がステージ実行の来歴を記録する。中間生成物:
         # 削除自由・パイプラインの動作には影響しない)
         self.manifests = self.base / "manifests"

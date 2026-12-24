@@ -27,6 +27,8 @@ from . import naming
 RELATED = 14
 # これより多く参照される記事は、共通点としての情報がほとんど無い。
 SHARED_CAP = 20_000
+# 関連記事の計算で使う共通点の数の上限(希少なものから)。
+SHARED_MAX = 3000
 # 航路の選択肢: 最短と重ならない別の道の数。
 ALTERNATIVES = 2
 # 静かな道で通らない記事の被リンク数(道が無ければ順に緩める)。
@@ -159,8 +161,8 @@ class Atlas:
                 (self.in_ptr, self.in_idx, self.out_ptr, self.out_idx, self.outdeg)):
             m = np.asarray(idx[ptr[i]:ptr[i + 1]], np.int64)
             m = m[(deg[m] <= SHARED_CAP) & ~self.cross[m]]
-            if len(m) > 3000:   # 巨大記事: 希少な共通点から優先して使う
-                m = m[np.argsort(deg[m], kind="stable")[:3000]]
+            if len(m) > SHARED_MAX:   # 巨大記事: 希少な共通点から優先して使う
+                m = m[np.argsort(deg[m], kind="stable")[:SHARED_MAX]]
             v, own = _gather(back, bidx, m)
             parts.append((v, m[own], 1.0 / np.log(2.0 + deg[m[own]])))
         # 「どこから言及されるか」は雑音が多い。本文が短く、言及先だけでは

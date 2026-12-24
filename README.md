@@ -75,7 +75,7 @@ wikiuniverse/
 │   │   │                  #   (+ prune = レイアウト用グラフの実験腕)
 │   │   ├── catalog.py     #   purity / catalog(data/final/ 台帳)
 │   │   ├── layout.py      #   layout_global / layout_local(並列ランチャ経由)/ recompose
-│   │   ├── publish.py     #   publish(data/atlas/ への出版)
+│   │   ├── publish.py     #   publish(data/atlas/ への出版)/ site(静的サイトの生成)
 │   │   └── audit.py       #   audit_atlas / audit_names / audit_layout(読み取り専用)
 │   ├── dumpio.py          # ダウンロード(resume/並列)、gz ストリーム、json I/O、now_iso
 │   ├── sqlparse.py        # page/linktarget/redirect のストリーミング解析 → parsed/
@@ -88,6 +88,7 @@ wikiuniverse/
 │   │   ├── shape.py       #   銀河の形づくり(渦巻・楕円・不規則)
 │   │   ├── naming.py      #   表示名・検索の正規化・「交差点」記事の規則
 │   │   ├── query.py       #   検索・関連記事・航路(HTTP 非依存)
+│   │   ├── site.py        #   静的サイト用データの生成(サーバ無しで動く公開物)
 │   │   └── serve.py       #   ローカル配信サーバ(`python -m wu serve`)
 │   ├── community/         # コミュニティ検出と銀河カタログの実装本体
 │   │   ├── fullgraph.py   #   フルグラフ Leiden(cmd_dedup/detect/subdivide/metrics/
@@ -112,7 +113,7 @@ wikiuniverse/
 │   │   ├── report.py      #   プロット(matplotlib)+ Markdown レポート
 │   │   └── compare_body_vs_pagelinks.py # 本文次数 vs pagelinks 次数の対比較
 │   └── cli.py             # python -m wu <sub>(serve/stages/plan/run + subset-id/subset-bfs/analyze)
-├── tests/                 # スクリプト式テスト 11 本(ネットワーク不要。synth_data/ は
+├── tests/                 # スクリプト式テスト 12 本(ネットワーク不要。synth_data/ は
 │                          #   実行時再生成。役割分担は各ファイルの docstring 参照)
 │   ├── fixture.py               # 共有 fixture ビルダー(60 記事の偽ダンプ)
 │   ├── test_pipeline_core.py    # 基盤(レジストリ/設定/runner/manifest/fail-fast)
@@ -122,6 +123,7 @@ wikiuniverse/
 │   ├── test_catalog.py          # 統合スイート(全チェーン + レイアウト/ローカル/並列/
 │   │                            #   監査/リンク往復/cp932 の単体節)
 │   ├── test_atlas.py            # 公開面(出版・検索・関連・航路・HTTP・銀河団の配置)
+│   ├── test_site.py             # 静的サイト(書き出しと、ブラウザ側の読み手との照合)
 │   └── test_synthetic / test_paths / test_bodylinks / test_catlinks / test_subdivide
 ├── viewer/                # React+TS+three ビューア
 ├── notebooks/poc_colab.ipynb  # Colab 実行版 PoC ノートブック(閲覧用)
@@ -149,6 +151,7 @@ data/
 ├── layout/      # [成果] 座標 run。1 run = 1 ディレクトリ(命名 <YYYYMMDD>_<slug>)
 │   └── <run>/   #   macro/galaxy/article_positions.parquet + layout_meta + preview + shards
 ├── atlas/       # [成果=配信] ビューア公開面: universe.json + stars.bin + index/(サーバ専用)
+├── site/        # [中間] 静的サイト。中身をそのまま置けば動く(atlas/ と viewer から再生成できる)
 └── manifests/   # [中間] ランナーの実行台帳(`wu run` 1 回 = 1 JSON、追加専用。
                  #   ステージ・解決パラメータ・所要時間・バージョン・git 状態の来歴)
 ```
@@ -479,6 +482,39 @@ python -m wu serve                        # http://127.0.0.1:8000/
   int16×3)と明るさ(u8)。計 10.6MB で、ブラウザが読むのはこの 2 つだけ。
 - `index/`: リンクの CSR・タイトル・別名ハッシュ(約 720MB)。サーバが mmap し、配信はしない。
 - API(`/api/`): `search` / `article` / `brief` / `lookup` / `titles` / `routes` / `picks`。
+
+### 静的サイト版(計算するサーバが要らない公開物)
+
+検索・関連記事・航路をすべてブラウザの中で計算する版を、ファイルの集まりとして書き出せる。
+画面も機能も同じで、リンクは 1 本も間引かない。
+
+```bash
+cd viewer && npm run build:site && cd ..  # 静的サイト版の画面(viewer/dist-site)
+python -m wu run site                     # data/site/ を生成(日本語版全体で約 20 分。約 315 MB)
+python -m wu serve --site                 # 公開先と同じ条件で確かめる
+```
+
+`data/site/` の中身を、ファイルの一部だけの要求(Range)に応える場所へそのまま置けば動く
+(GitHub Pages で応えることを確認済み。応えない場所では、1 ファイル 8 MB 以下の単位で
+丸ごと読む)。置く場所の URL の深さは問わない。画面だけを直したときは、同じ 2 つの
+コマンドで差し替わる(データは公開面が変わらない限り作り直さない)。
+
+全部は読まず、要る小片(約 3 KB)だけを読んで、サーバと同じ答えを出す:
+
+- **最短・別の道**(`viewer/src/data/site/route.ts`): 両端から広げた 2 つの波面を結ぶリンクを、
+  重みの軽い記事から読む。残りをどう組み合わせても今の道に勝てないと分かったら止める。
+  最短の道を先に見せ、ほかの道は見つかるたびに加える。
+- **話題をつたう道**: 銀河どうしの最も易しい一歩から「あと最低どれだけかかるか」を見積もり、
+  見込みの無い記事を読まない。それでも読む量が多いので、画面で頼まれてから探す。
+- **検索**(`names.ts`): 前方一致は名前順の表、途中の一致は有名な順の表と 2 文字の組の索引で
+  探し、上位が確定したら止める。
+- **関連記事**(`library.ts`): どの 14 記事かだけを保存し、点数・理由・つながりは計算し直す。
+- **星**: 明るい順に区切って送る。最初の 約 0.4 MB で宇宙が見え、残りは眺めている間に届く。
+
+「おまかせ」などの行き先は、書き出しのときに選んだ候補(2 種類、各 2,048 件)から出す。
+サーバの答えとの照合は `node viewer/tests/site.check.ts <data/site> <answers.json>`
+(`tests/test_site.py` が小さな宇宙で実行する)。航路と関連記事の式は `wu/atlas/query.py` と
+ブラウザ側の両方にあるので、変えるときは両方を直す。
 
 ### 設計の骨格
 

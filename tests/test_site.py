@@ -1,0 +1,186 @@
+"""静的サイト用データ(wu/atlas/site.py)の単体テスト。
+
+乱数で作った中くらいの宇宙(1,500 記事)を小さな小片に分けて書き出し、
+  1. 関連記事の選び方が、サーバの計算(query.Atlas)と一致すること
+  2. ブラウザ側の読み手(viewer/src/data/site/)が、検索・別名・関連記事・航路で
+     サーバと同じ答えを出すこと(Node.js があるときだけ。無ければその旨を表示)
+  3. 確認用の配信が、ファイルの一部だけの要求に正しく応えること
+を確かめる。数十秒・ネットワーク不要(HTTP は 127.0.0.1 の空きポートのみ)。
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import urllib.request
+from argparse import Namespace
+from pathlib import Path
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+
+import numpy as np  # noqa: E402
+
+from wu.atlas import naming, site  # noqa: E402
+from wu.atlas.build import _csr  # noqa: E402
+from wu.atlas.query import Atlas  # noqa: E402
+from wu.atlas.serve import make_site_server  # noqa: E402
+from wu.paths import Dirs  # noqa: E402
+from wu.sqlparse import h64  # noqa: E402
+
+BASE = os.path.join(HERE, "synth_data", "site_fixture")
+N, G = 1500, 24
+CHECK = Path(ROOT) / "viewer" / "tests" / "site.check.ts"
+
+
+def write_world():
+    """索引(data/atlas/)を直接書く。人気の偏り・銀河内の濃いリンク・行き止まりを含む。"""
+    shutil.rmtree(BASE, ignore_errors=True)
+    d = Dirs(BASE)
+    idx = d.ensure(d.atlas / "index")
+    rng = np.random.default_rng(11)
+    gal = np.sort(rng.integers(0, G, N))
+    fame = rng.pareto(0.9, N) + 0.05
+    src = rng.choice(N, 9000, p=(w := rng.pareto(1.5, N) + 0.1) / w.sum())
+    dst = rng.choice(N, 9000, p=fame / fame.sum())
+    near = rng.random(9000) < 0.6                      # 同じ銀河の中で選び直す
+    first = np.searchsorted(gal, np.arange(G + 1))
+    g = gal[src]
+    dst = np.where(near, first[g] + (rng.random(9000) ** 2 * (first[g + 1] - first[g])).astype(int), dst)
+    ok = src != dst
+    # 星番号 = 銀河順、銀河内は被リンクの多い順
+    indeg = np.bincount(np.unique(src[ok] * N + dst[ok]) % N, minlength=N)
+    order = np.lexsort((np.arange(N), -indeg, gal))
+    star = np.empty(N, int)
+    star[order] = np.arange(N)
+    src, dst = star[src[ok]], star[dst[ok]]
+    out_ptr, out_idx = _csr(src, dst, N)
+    in_ptr, in_idx = _csr(dst, src, N)
+
+    # 短い文字の組み合わせ: 部分一致・前方一致・同じ正規化名が何度も出る
+    letters = list("アあいイうカ日本東京Aa1é𠮷") + ["_"]
+    seen, titles = set(), []
+    while len(titles) < N:
+        t = "".join(rng.choice(letters, rng.integers(1, 9))).strip("_")
+        if t and "__" not in t and t not in seen:
+            seen.add(t)
+            titles.append(t)
+    for name, col in (("titles", titles), ("norm", [naming.normalize(t) for t in titles])):
+        enc = [t.encode("utf-8") for t in col]
+        off = np.zeros(N + 1, np.int64)
+        np.cumsum([len(x) + 1 for x in enc], out=off[1:])
+        (idx / f"{name}.txt").write_bytes(b"\n".join(enc) + b"\n")
+        np.save(idx / f"{name}_off.npy", off)
+    alias = {t: i for i, t in enumerate(titles)}
+    for k in range(400):
+        alias.setdefault(f"別名{k}", int(rng.integers(N)))
+    h = np.array([h64(t.encode()) for t in alias], np.uint64)
+    o = np.argsort(h)
+    cross = rng.random(N) < 0.03
+    for name, arr in (("alias_hash", h[o]),
+                      ("alias_star", np.array(list(alias.values()), np.int32)[o]),
+                      ("out_ptr", out_ptr), ("out_idx", out_idx),
+                      ("in_ptr", in_ptr), ("in_idx", in_idx),
+                      ("galaxy", gal.astype(np.int32)), ("crossroad", cross),
+                      ("pickable", np.ones(N, bool))):
+        np.save(idx / f"{name}.npy", arr)
+    deg = np.diff(in_ptr)
+    mag = np.rint(255 * np.log2(1 + deg) / np.log2(2 + deg.max())).astype(np.uint8)
+    pos = rng.integers(-32767, 32768, (N, 3)).astype("<i2")
+    (d.atlas / "stars.bin").write_bytes(
+        b"WUA1" + np.uint32(N).tobytes() + pos.tobytes() + mag.tobytes())
+    U = {"meta": {"schema_version": 1, "generated_at": "t", "n_articles": N,
+                  "n_links": len(out_idx)},
+         "fields": [{"key": "x", "name": "x", "color": "#fff"}],
+         "macros": [{"id": m, "field": 0} for m in range(5)],
+         "galaxies": [{"macro": g % 5, "start": int(first[g]), "n": int(first[g + 1] - first[g])}
+                      for g in range(G)]}
+    (d.atlas / "universe.json").write_text(json.dumps(U), "utf-8")
+    return d
+
+
+def answers(at, titles):
+    """サーバの答え。検索は、題名の一部・前方・全体・別名・1 文字・無い言葉。"""
+    rng = np.random.default_rng(2)
+    words = ["あ", "a", "1", "日本", "東京", "ああ", "aあ", "𠮷", "é", "別名7", "別名", "無い", "日本東京"]
+    for t in rng.choice(titles, 60).tolist():
+        i = int(rng.integers(len(t)))
+        words += [t, t[:2], t[i:i + 2], t.lower()]
+    words = [w for w in dict.fromkeys(words) if naming.normalize(w)]
+    pairs = [(int(a), int(b)) for a, b in rng.integers(0, N, (160, 2)) if a != b]
+    return {
+        "search": [[w, at.search(w, 8)] for w in words],
+        "lookup": [[w, at.alias(w)] for w in words],
+        "titles": [[g, at.titles(g)] for g in range(G)],
+        "article": [at.article(i) for i in rng.choice(N, 150, replace=False).tolist()],
+        "routes": [[a, b, at.routes(a, b)] for a, b in pairs],
+    }
+
+
+def check_related(d, at):
+    """書き出しに使うまとめ計算が、1 件ずつの計算と同じ記事を選ぶ。"""
+    work = d.ensure(d.site / "work")
+    np.save(work / "ones.npy", np.ones(len(at.out_idx)))
+    site._init_related(d.atlas, work)
+    got = site.related_ids(0, N)
+    for i in range(N):
+        rel = at.related(i, 60)                # 続きまで求め、点数で確かめる
+        want = [r["id"] for r in rel[:site.RELATED]]
+        assert len(got[i]) == len(set(got[i].tolist())) == len(want), (i, got[i], want)
+        # 選んだ記事が違ってよいのは、最後の 1 件と同点(表示の桁で)の場合だけ
+        score = {r["id"]: r["score"] for r in rel}
+        for x in set(got[i].tolist()) ^ set(want):
+            assert abs(score[x] - rel[len(want) - 1]["score"]) < 0.0011, (i, x, got[i], want)
+    site._W.clear()
+
+
+def check_http():
+    srv = make_site_server(BASE, "127.0.0.1", 0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        head = json.loads((Dirs(BASE).site / "site.json").read_text("utf-8"))
+        name = f"d/{head['version']}/out.0.bin"
+        raw = (Dirs(BASE).site / name).read_bytes()
+        url = f"http://127.0.0.1:{srv.server_address[1]}/{name}"
+        with urllib.request.urlopen(url, timeout=10) as r:
+            assert r.status == 200 and r.read() == raw
+        q = urllib.request.Request(url, headers={"Range": "bytes=10-29"})
+        with urllib.request.urlopen(q, timeout=10) as r:
+            assert r.status == 206 and r.read() == raw[10:30]
+            assert r.headers["Content-Range"] == f"bytes 10-29/{len(raw)}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def main():
+    d = write_world()
+    at = Atlas(d.atlas)
+    check_related(d, at)
+    args = Namespace(base=BASE, jobs=2, force=False, piece=60)
+    site.main(args)
+    head = d.site / "site.json"
+    made = head.stat().st_mtime_ns
+    site.main(args)                       # 公開面が同じなら作り直さない
+    assert head.stat().st_mtime_ns == made
+    H = json.loads(head.read_text("utf-8"))
+    for name, files in H["shelves"].items():
+        for k, size in enumerate(files):
+            assert (d.site / "d" / H["version"] / f"{name}.{k}.bin").stat().st_size == size
+    assert not (d.site / "d" / "work").exists()
+    check_http()
+
+    ans = Path(BASE) / "answers.json"
+    titles = [at.raw_title(i) for i in range(N)]
+    ans.write_text(json.dumps(answers(at, titles), ensure_ascii=False), "utf-8")
+    if shutil.which("node"):
+        subprocess.run(["node", str(CHECK), str(d.site), str(ans)], check=True)
+    else:
+        print("Node.js が無いため、ブラウザ側の読み手との照合は省きました")
+    print("*** SITE TEST PASSED ***")
+
+
+if __name__ == "__main__":
+    main()

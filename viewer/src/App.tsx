@@ -3,6 +3,7 @@
 
 import { useEffect, useRef } from 'react'
 import { loadAtlas } from '@/data/atlas'
+import { loadSite } from '@/data/site/client'
 import { Engine } from '@/space/engine'
 import { useStore } from '@/state/store'
 import { followUrl, toggleBare } from '@/state/voyage'
@@ -10,6 +11,8 @@ import { Entry, Welcome } from '@/ui/Entry'
 import { Dock, Legend, Tip } from '@/ui/Hud'
 import { Panel } from '@/ui/Panel'
 import { Caption } from '@/ui/Route'
+
+const load = import.meta.env.MODE === 'site' ? loadSite : loadAtlas
 
 export default function App() {
   const space = useRef<HTMLDivElement>(null)
@@ -25,7 +28,7 @@ export default function App() {
     let engine: Engine | null = null
     let live = true
     const onUrl = (): void => void followUrl()
-    loadAtlas(progress => useStore.setState({ progress }))
+    load(progress => useStore.setState({ progress }))
       .then(a => {
         if (!live || !space.current) return
         engine = new Engine(space.current, a)

@@ -36,10 +36,17 @@ export function Finder({ label, placeholder, value = null, onPick, inputRef }: P
     flight.current?.abort()
     const ctl = new AbortController()
     flight.current = ctl
-    const found = await api.search(text, ctl.signal)
-    answered.current = text
-    setHits(found)
-    setAt(0)
+    let shown: SearchHit[] = []
+    const show = (found: SearchHit[]): void => {
+      // 先に出した候補の並びが変わらなければ、選んでいる位置を保つ。
+      const same = shown.length > 0 && shown.every((h, i) => h.id === found[i]?.id)
+      shown = found
+      answered.current = text
+      setHits(found)
+      if (!same) setAt(0)
+    }
+    const found = await api.search(text, ctl.signal, h => h.length > 0 && !ctl.signal.aborted && show(h))
+    show(found)
     return found
   }
   const report = (e: unknown): void => {
