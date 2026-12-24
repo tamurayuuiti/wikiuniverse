@@ -36,7 +36,7 @@ metrics/cluster/export accept either --resolution (=> tag res<R>) or --tag.
 
 Memory budget (32GB machine):
   dedup      peak ~4-5 GB   detect ~7-9 GB RSS
-  subdivide  ~2-4 GB + per-subgraph Leiden (largest blob 246k nodes is trivial)
+  subdivide  ~1 GB + per-subgraph Leiden in worker processes
   metrics    ~3 GB (2 passes + induced-edge buffer ~0.7 GB)
 
 Usage (typical full sequence):
@@ -57,9 +57,9 @@ import time
 import numpy as np
 
 
-from ..dumpio import now_iso as _now, read_json, write_json  # noqa: E402,F401
+from ..dumpio import map_chunks, now_iso as _now, read_json, write_json  # noqa: E402,F401
 from ..paths import Dirs  # noqa: E402
-from ..stats import load_edges_mmap, load_titles  # noqa: E402
+from ..stats import compact_lookup, load_edges_mmap, load_titles  # noqa: E402
 
 from .analysis import SEED  # noqa: E402  # 乱数シードの単一の真実源
 SHIFT = 21  # compact idx < 2^21 = 2,097,152  (jawiki: 1,516,326 articles)
@@ -96,6 +96,38 @@ def _load_undirected(dirs: Dirs, name: str | None = None) -> np.ndarray:
         sys.exit(f"{p} not found - run `dedup` (or `prune`) first")
     cnt = os.path.getsize(p) // 8
     return np.memmap(p, dtype=np.int32, mode="r", shape=(cnt, 2))
+
+
+def group_internal(E, memb: np.ndarray, G: int, chunk: int = 4_000_000):
+    """両端が同じ群(銀河団・銀河)にある辺を、群ごとに集める。
+
+    返り値は (offs, 辺)。群 g の辺は offs[g]:offs[g+1] で、元の並び順を保つ。端点は
+    群の中での番号(群の記事を番号順に並べた位置)なので、そのまま群ごとの部分グラフになる。
+    """
+    size = np.bincount(memb, minlength=G)
+    local = np.empty(len(memb), np.uint16 if size.max(initial=0) <= 1 << 16 else np.int32)
+    local[np.argsort(memb, kind="stable")] = (
+        np.arange(len(memb)) - np.repeat(np.cumsum(size) - size, size))
+    group = memb.astype(np.uint16) if G <= 1 << 16 else memb    # 16 bit なら基数整列になり速い
+    offs = np.zeros(G + 1, np.int64)
+    for i in range(0, len(E), chunk):
+        g = group.take(np.asarray(E[i : i + chunk]))
+        offs[1:] += np.bincount(g[g[:, 0] == g[:, 1], 0], minlength=G)
+    np.cumsum(offs, out=offs)
+    buf = np.empty((int(offs[-1]), 2), local.dtype)
+    fill = offs[:-1].copy()
+    for i in range(0, len(E), chunk):
+        blk = np.asarray(E[i : i + chunk])
+        g = group.take(blk)
+        at = np.flatnonzero(g[:, 0] == g[:, 1])
+        g = g[at, 0]
+        cnt = np.bincount(g, minlength=G)
+        # 群の順に並べた k 番目の行き先 = 群の書き込み位置 + その群の中での順位
+        to = np.arange(len(g)) + np.repeat(fill - (np.cumsum(cnt) - cnt), cnt)
+        buf[to] = local.take(blk[at[np.argsort(g, kind="stable")]])
+        fill += cnt
+    assert np.array_equal(fill, offs[1:]), "bucket fill mismatch (scatter bug)"
+    return offs, buf
 
 
 def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
@@ -147,46 +179,43 @@ def cmd_dedup(dirs: Dirs, chunk: int = 10_000_000, edges_in: str = "edges_ns0.bi
         raise RuntimeError(f"too many articles ({n}) for SHIFT={SHIFT}; bump SHIFT")
     E = load_edges_mmap(os.path.join(dirs.graph, edges_in))
     m = len(E)
+    idx_of = compact_lookup(article_ids)
     keys = np.empty(m, dtype=np.int64)
-    bad = 0
+    k = bad = n_self = 0
     for i in range(0, m, chunk):
-        blk = np.asarray(E[i : i + chunk]).astype(np.int64)
-        s = np.clip(np.searchsorted(article_ids, blk[:, 0]), 0, n - 1)
-        d = np.clip(np.searchsorted(article_ids, blk[:, 1]), 0, n - 1)
-        ok = (article_ids[s] == blk[:, 0]) & (article_ids[d] == blk[:, 1])
+        blk = idx_of.take(np.asarray(E[i : i + chunk]), mode="clip")
+        ok = (blk >= 0).all(axis=1)
         bad += int((~ok).sum())
-        s, d = s[ok], d[ok]
-        lo = np.minimum(s, d)
-        hi = np.maximum(s, d)
-        keys[i : i + len(lo)] = (lo << SHIFT) | hi
-        if len(lo) < len(blk):
-            keys[i + len(lo) : i + len(blk)] = -1
-        print(f"  remap {i + len(blk):,}/{m:,} ({time.time()-t0:.0f}s)", flush=True)
-    keys = keys[keys >= 0]
-    mask = (keys & ((1 << SHIFT) - 1)) != (keys >> SHIFT)
-    n_self = int((~mask).sum())
-    keys = keys[mask]
+        loop = blk[:, 0] == blk[:, 1]
+        n_self += int((loop & ok).sum())
+        blk = blk[ok & ~loop]
+        keys[k : k + len(blk)] = (blk.min(axis=1).astype(np.int64) << SHIFT) | blk.max(axis=1)
+        k += len(blk)
+        print(f"  remap {min(i + chunk, m):,}/{m:,} ({time.time()-t0:.0f}s)", flush=True)
+    keys = keys[:k]
     print(f"[dedup] sorting {len(keys):,} keys ...", flush=True)
-    keys.sort()      # その場で並べて重複を落とす(np.unique は数倍遅く、作業領域も要る)
-    uq = keys[np.append(True, keys[1:] != keys[:-1])] if len(keys) else keys
-    del keys
+    keys.sort()      # その場で並べ、重複を落としながら少しずつ書く(作業領域は keys だけ)
     out_path = os.path.join(dirs.graph, out_name)
-    out = np.empty(len(uq) * 2, dtype=np.int32)
-    out[0::2] = (uq >> SHIFT).astype(np.int32)
-    out[1::2] = (uq & ((1 << SHIFT) - 1)).astype(np.int32)
-    out.tofile(out_path)
+    n_out = 0
+    with open(out_path, "wb") as f:
+        for i in range(0, k, chunk):
+            blk = keys[i : i + chunk]
+            blk = blk[np.append(i == 0 or keys[i - 1] != blk[0], blk[1:] != blk[:-1])]
+            np.stack([blk >> SHIFT, blk & ((1 << SHIFT) - 1)], axis=1).astype(np.int32).tofile(f)
+            n_out += len(blk)
+    del keys
     meta = {
         "stage": "dedup", "created_at": _now(), "in_file": edges_in,
         "n_articles": n, "n_directed_edges": m,
         "n_endpoint_remap_failures": bad, "n_self_loops_dropped": n_self,
-        "n_undirected_unique_edges": int(len(uq)),
-        "reciprocity_implied": float(1.0 - len(uq) / max(1, m - bad)) if m else None,
+        "n_undirected_unique_edges": n_out,
+        "reciprocity_implied": float(1.0 - n_out / max(1, m - bad)) if m else None,
         "shift": SHIFT, "secs": round(time.time() - t0, 1),
         "out_file": out_path, "out_bytes": os.path.getsize(out_path),
         **_versions(),
     }
     write_json(os.path.join(dirs.graph, meta_name), meta)
-    print(f"[dedup] {m:,} directed -> {len(uq):,} undirected unique "
+    print(f"[dedup] {m:,} directed -> {n_out:,} undirected unique "
           f"({meta['secs']}s) -> {out_path}")
     return meta
 
@@ -336,6 +365,13 @@ def _partition_recursive(n_local: int, edges: np.ndarray, objective: str, resolu
     return inv.astype(np.int32), info
 
 
+def _subdivide_one(task):
+    """1 つの銀河団の分割(別プロセスで動く)。乱数の種は毎回置き直すので、並列数によらず同じ。"""
+    t0 = time.time()
+    labels, info = _partition_recursive(*task)
+    return labels, info, round(time.time() - t0, 1)
+
+
 def cmd_subdivide(dirs: Dirs, tag: str, min_size: int = 100, max_galaxy: int = 10000,
                   sub_resolution: float = 1.0, sub_objective: str = "modularity",
                   depth: int = 4, seed: int = SEED, chunk: int = 4_000_000,
@@ -357,89 +393,48 @@ def cmd_subdivide(dirs: Dirs, tag: str, min_size: int = 100, max_galaxy: int = 1
           f"min_size={min_size} max_galaxy={max_galaxy} sub_res={sub_resolution} "
           f"objective={sub_objective} depth={depth}")
 
-    # ---- pass 1: count induced edges per community
-    cnt = np.zeros(C, np.int64)
-    for i in range(0, len(E), chunk):
-        blk = np.asarray(E[i : i + chunk])
-        mu = memb[blk[:, 0].astype(np.int64)]
-        same = mu == memb[blk[:, 1].astype(np.int64)]
-        cnt += np.bincount(mu[same], minlength=C)
-    offs = np.zeros(C + 1, np.int64)
-    offs[1:] = np.cumsum(cnt)
-    total_ind = int(cnt.sum())
-    print(f"[subdivide] induced edges total: {total_ind:,} "
-          f"(pass1 {time.time()-t0:.0f}s)", flush=True)
-
-    # ---- pass 2: bucket induced edges (CSR-style scatter)
-    # NOTE: `fill[c] = pos + 1` with duplicate community ids in a chunk is WRONG
-    # (fancy-index assignment keeps only the last write). Instead: stable-sort the
-    # chunk's same-community edges by community, compute each edge's rank within
-    # its community group, and place it at (current head + rank).
-    buf = np.empty((total_ind, 2), np.int32)
-    fill = offs[:-1].copy()
-    for i in range(0, len(E), chunk):
-        blk = np.asarray(E[i : i + chunk])
-        u = blk[:, 0].astype(np.int64)
-        v = blk[:, 1].astype(np.int64)
-        mu = memb[u]
-        same = mu == memb[v]
-        if not same.any():
-            continue
-        c = mu[same]
-        us = u[same].astype(np.int32)
-        vs = v[same].astype(np.int32)
-        oc = np.argsort(c, kind="stable")
-        cs = c[oc]
-        uniq, first = np.unique(cs, return_index=True)
-        uniq_idx = np.searchsorted(uniq, cs)
-        rank = np.arange(len(cs), dtype=np.int64) - first[uniq_idx]
-        cnt_uniq = np.diff(np.append(first, len(cs)))
-        pos = fill[uniq][uniq_idx] + rank
-        buf[pos, 0] = us[oc]
-        buf[pos, 1] = vs[oc]
-        fill[uniq] += cnt_uniq
-    assert np.array_equal(fill, offs[1:]), "bucket fill mismatch (scatter bug)"
-    del fill
-    print(f"[subdivide] bucketed ({time.time()-t0:.0f}s)", flush=True)
+    offs, buf = group_internal(E, memb, C, chunk)
+    print(f"[subdivide] induced edges total: {len(buf):,} "
+          f"(bucketed {time.time()-t0:.0f}s)", flush=True)
 
     # ---- per-community subdivision
     order = np.argsort(memb, kind="stable")
     starts = np.searchsorted(memb[order], np.arange(C + 1))
+    sizes = np.diff(starts)
+    # 銀河団どうしは独立なので並列に解く。最長のものが最後に残らないよう、大きい順に始める。
+    todo = [int(c) for c in np.argsort(-sizes, kind="stable") if sizes[c] >= min_size]
+    tasks = ((int(sizes[c]), buf[offs[c] : offs[c + 1]], sub_objective, sub_resolution,
+              max_galaxy, depth, seed) for c in todo)
+    parts = {}
+    for c, part in zip(todo, map_chunks(_subdivide_one, tasks)):
+        parts[c] = part
+        if sizes[c] >= 5000:
+            lsizes = np.bincount(part[0])
+            print(f"  comm {c}: size={sizes[c]:,} E_in={offs[c + 1] - offs[c]:,} -> "
+                  f"C_sub={len(lsizes)} largest={lsizes.max()/sizes[c]:.3f} "
+                  f"({part[2]:.0f}s)", flush=True)
+    del buf
+
     refined = np.empty(n, np.int32)
     next_label = 0
     diag = []
     for c in range(C):
         members = order[starts[c] : starts[c + 1]]
-        size = len(members)
-        e_glob = buf[offs[c] : offs[c + 1]]
-        if size < min_size:
+        row = {"orig_comm": c, "size": len(members), "E_in": int(offs[c + 1] - offs[c])}
+        if c not in parts:
             refined[members] = next_label
-            diag.append({"orig_comm": c, "size": size, "E_in": int(len(e_glob)),
-                         "action": "kept", "C_sub": 1,
-                         "label_start": next_label})
+            diag.append({**row, "action": "kept", "C_sub": 1, "label_start": next_label})
             next_label += 1
             continue
-        loc = np.stack([np.searchsorted(members, e_glob[:, 0].astype(np.int64)),
-                        np.searchsorted(members, e_glob[:, 1].astype(np.int64))],
-                       axis=1).astype(np.int32)
-        t1 = time.time()
-        labels, info = _partition_recursive(size, loc, sub_objective, sub_resolution,
-                                            max_galaxy, depth, seed)
+        labels, info, secs = parts[c]
         lsizes = np.bincount(labels)
         refined[members] = next_label + labels
-        diag.append({"orig_comm": c, "size": size, "E_in": int(len(e_glob)),
-                     "action": "split", "C_sub": int(labels.max()) + 1,
+        diag.append({**row, "action": "split", "C_sub": len(lsizes),
                      "modularity_sub": info.get("modularity"),
-                     "largest_sub_share": float(lsizes.max() / size),
+                     "largest_sub_share": float(lsizes.max() / len(members)),
                      "median_sub_size": float(np.median(lsizes[lsizes > 0])),
-                     "secs": round(time.time() - t1, 1),
-                     "label_start": next_label})
-        if size >= 5000:
-            print(f"  comm {c}: size={size:,} E_in={len(e_glob):,} -> "
-                  f"C_sub={int(labels.max())+1} largest={lsizes.max()/size:.3f} "
-                  f"({time.time()-t1:.0f}s)", flush=True)
-        next_label += int(labels.max()) + 1
-    del buf
+                     "secs": secs, "label_start": next_label})
+        next_label += len(lsizes)
 
     C_final = next_label
     out_path = os.path.join(outdir, f"membership_{out_tag}.npy")

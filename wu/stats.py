@@ -39,6 +39,17 @@ def load_titles(parsed_dir: str):
     return tbl.column("page_id").to_numpy(), tbl.column("title")
 
 
+def compact_lookup(article_ids: np.ndarray) -> np.ndarray:
+    """page_id → 記事番号(記事表での位置)の表。記事でなければ -1。
+
+    末尾は常に -1 なので、`take(…, mode="clip")` で引けば、範囲外の番号も -1 になる。
+    記事表の二分探索より 1 桁速い。
+    """
+    lut = np.full(int(article_ids.max(initial=0)) + 2, -1, np.int32)
+    lut[article_ids] = np.arange(len(article_ids), dtype=np.int32)
+    return lut
+
+
 def full_stats(dirs: Dirs, out_json: str | None = None, titles_needed: int = 200):
     t0 = time.time()
     out_json = out_json or dirs.full_stats
@@ -49,19 +60,16 @@ def full_stats(dirs: Dirs, out_json: str | None = None, titles_needed: int = 200
     # remap page_id -> compact idx (all edge endpoints are articles by construction)
     outdeg = np.zeros(n_nodes, dtype=np.int64)
     indeg = np.zeros(n_nodes, dtype=np.int64)
+    idx_of = compact_lookup(article_ids)
     CH = 5_000_000
     n_edges = len(E)
     bad = 0
     for i in range(0, n_edges, CH):
-        blk = np.asarray(E[i : i + CH]).astype(np.int64)
-        s = np.searchsorted(article_ids, blk[:, 0])
-        d = np.searchsorted(article_ids, blk[:, 1])
-        sc = np.clip(s, 0, n_nodes - 1)
-        dc = np.clip(d, 0, n_nodes - 1)
-        ok = (article_ids[sc] == blk[:, 0]) & (article_ids[dc] == blk[:, 1])
+        at = idx_of.take(np.asarray(E[i : i + CH]), mode="clip")
+        ok = (at >= 0).all(axis=1)
         bad += int((~ok).sum())
-        outdeg += np.bincount(sc[ok], minlength=n_nodes)
-        indeg += np.bincount(dc[ok], minlength=n_nodes)
+        outdeg += np.bincount(at[ok, 0], minlength=n_nodes)
+        indeg += np.bincount(at[ok, 1], minlength=n_nodes)
 
     deg = outdeg + indeg
     dirs.ensure(dirs.graph)

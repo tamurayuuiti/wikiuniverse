@@ -3,16 +3,14 @@
 スキーマ(2026 ダンプ): pagelinks(pl_from, pl_from_namespace, pl_target_id)
   pl_target_id -> linktarget(lt_id, lt_namespace, lt_title)
 
-解決パイプライン(チャンク毎に完全ベクトル化):
+リンク先は linktarget の番号(1 千万種)で決まるので、行ごとではなく番号ごとに 1 度だけ
+解決して表にする(_target_table)。行の処理は表引きだけになる:
   1. pl_from_namespace == 0 の行を残す
-  2. pl_from がリダイレクトページの行を落とす(リダイレクトはノードではない)
-  3. lt_id -> blake2b64(title)(dense 配列経由。0 = 非 ns0/欠落)
-  4. hash -> page_id(ソート済み ns0-all ハッシュ表の searchsorted。miss = 赤リンク)
-  5. リダイレクト先は rd_map で解決(宙づり -> 除去)
-  6. セルフループを除去。src は非リダイレクト記事であることを要求
-  7. (src, dst) int32 ペアを edges_ns0.bin へ追記
+  2. pl_from がリダイレクトページ・記事でないページの行を落とす
+  3. lt_id -> リンク先の page_id(非 ns0・赤リンク・宙づりのリダイレクトは落とす)
+  4. セルフループを除去し、(src, dst) int32 ペアを edges_ns0.bin へ追記
 
-チェックポイント付き: (解凍後オフセット, 既読行数)が永続化されるため、
+チェックポイント付き: (処理し終えた行の終わりの、解凍後オフセット)が永続化されるため、
 中断した実行は gzip ストリームの高速送りから再開できる。
 """
 from __future__ import annotations
@@ -23,10 +21,46 @@ import re
 import time
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.csv as pacsv
 
-from .dumpio import read_json, stream_decompressed, write_json
+from .dumpio import read_ahead, read_json, stream_decompressed, write_json
 
 PL_RE = re.compile(rb"\((\d+),(-?\d+),(\d+)\)")
+# 行の並びを CSV に直すための変換: 「)」を改行にし、数字・「,」「-」・改行のほかは消す
+_TO_CSV = bytes(10 if c == ord(")") else c for c in range(256))
+_DROP = bytes(c for c in range(256) if c not in b"0123456789,-)\r\n")
+NON_NS0, REDLINK, DANGLING = 0, -1, -2      # _target_table の、リンク先が無い理由
+
+
+def _parse_rows(chunk: bytes):
+    """「(数, 数, 数)」の並び → 3 列。"""
+    if b"--" in chunk or b"/*" in chunk or b"CREATE" in chunk:   # ダンプの前書き・後書きを含む
+        flat = itertools.chain.from_iterable(PL_RE.findall(chunk))
+        return np.fromiter(map(int, flat), np.int64).reshape(-1, 3).T
+    csv = chunk.lstrip(b", ;\r\n").replace(b"),", b")").translate(_TO_CSV, _DROP)
+    if not csv.strip():
+        return np.zeros((3, 0), np.int64)
+    names = ["from", "ns", "target"]
+    t = pacsv.read_csv(
+        pa.py_buffer(csv), read_options=pacsv.ReadOptions(column_names=names),
+        convert_options=pacsv.ConvertOptions(column_types=dict.fromkeys(names, pa.int64())))
+    return [t[k].to_numpy() for k in names]
+
+
+def _target_table(lt_hash, all_h, all_pid, rd_from, rd_final) -> np.ndarray:
+    """lt_id → リンク先の記事の page_id(リダイレクト解決済み)。無ければ理由の番号(0 以下)。"""
+    table = np.full(len(lt_hash) + 1, NON_NS0, np.int32)    # 末尾は、表に無い番号のため
+    at = np.flatnonzero(lt_hash)
+    hv = lt_hash[at]
+    pos = np.minimum(np.searchsorted(all_h, hv), len(all_h) - 1)
+    dst = np.where(all_h[pos] == hv, all_pid[pos], REDLINK)
+    if len(rd_from):
+        pos = np.minimum(np.searchsorted(rd_from, dst), len(rd_from) - 1)
+        final = np.where(rd_final[pos] == 0, DANGLING, rd_final[pos])
+        dst = np.where(rd_from[pos] == dst, final, dst)
+    table[at] = dst
+    return table
 
 
 def build_edges(pagelinks_gz: str, parsed_dir: str, out_bin: str, ckpt_path: str,
@@ -35,7 +69,7 @@ def build_edges(pagelinks_gz: str, parsed_dir: str, out_bin: str, ckpt_path: str
     z = np.load(os.path.join(parsed_dir, "ns0_all_hashes.npz"))
     all_h, all_pid = z["hashes"], z["page_ids"]
     article_ids = np.load(os.path.join(parsed_dir, "article_ids.npy"))
-    lt_hash = np.load(os.path.join(parsed_dir, "lt_hash_ns0.npy"), mmap_mode="r")
+    lt_hash = np.load(os.path.join(parsed_dir, "lt_hash_ns0.npy"))
     rd = np.load(os.path.join(parsed_dir, "rd_map.npz"))
     rd_from, rd_final = rd["rd_from"], rd["rd_final"]
 
@@ -62,11 +96,17 @@ def build_edges(pagelinks_gz: str, parsed_dir: str, out_bin: str, ckpt_path: str
         fout.seek(counters["kept"] * 8)
         fout.truncate()
 
-    last_log = t0
-    n_lt = len(lt_hash)
-    carry = b""
+    target_of = _target_table(lt_hash, all_h, all_pid, rd_from, rd_final)
+    del z, all_h, all_pid, lt_hash
+    # page_id → 1 = 記事 / 2 = リダイレクト / 0 = どちらでもない(末尾は、範囲外の番号のため)
+    kind = np.zeros(int(max(article_ids.max(initial=0), rd_from.max(initial=0))) + 2, np.uint8)
+    kind[article_ids] = 1
+    kind[rd_from] = 2
 
-    for off, chunk in stream_decompressed(pagelinks_gz, chunk_bytes, skip_to=skip_to):
+    last_log = t0
+    carry = b""
+    off = skip_to
+    for off, chunk in read_ahead(stream_decompressed(pagelinks_gz, chunk_bytes, skip_to=skip_to)):
         # cut at last complete tuple; carry the remainder to the next chunk
         chunk = carry + chunk
         cut = chunk.rfind(b")")
@@ -74,84 +114,26 @@ def build_edges(pagelinks_gz: str, parsed_dir: str, out_bin: str, ckpt_path: str
             carry = chunk
             continue
         carry = chunk[cut + 1 :]
-        chunk = chunk[: cut + 1]
-        matches = PL_RE.findall(chunk)
-        if matches:
-            flat = itertools.chain.from_iterable(matches)
-            arr = np.fromiter(map(int, flat), dtype=np.int64, count=3 * len(matches)).reshape(-1, 3)
-            del matches, flat
-            n = len(arr)
-            counters["rows_total"] += n
+        src, ns, lt = _parse_rows(chunk[: cut + 1])
+        counters["rows_total"] += len(src)
 
-            m = arr[:, 1] == 0
-            counters["from_non_ns0"] += int(n - m.sum())
-            arr = arr[m]
-            src = arr[:, 0]
-            lt = arr[:, 2]
+        m = ns == 0
+        counters["from_non_ns0"] += int(len(m) - m.sum())
+        k = kind.take(src, mode="clip")
+        counters["src_is_redirect"] += int((m & (k == 2)).sum())
+        counters["src_not_article"] += int((m & (k == 0)).sum())
+        m &= k == 1
+        src, dst = src[m], target_of.take(lt[m], mode="clip")
+        for key, why in (("target_non_ns0", NON_NS0), ("target_redlink", REDLINK),
+                         ("target_dangling_redirect", DANGLING)):
+            counters[key] += int((dst == why).sum())
+        m = dst > 0
+        loops = src == dst
+        counters["self_loops"] += int(loops.sum())
+        m &= ~loops
+        np.stack([src[m], dst[m]], axis=1).astype(np.int32).tofile(fout)
+        counters["kept"] += int(m.sum())
 
-            # (2) src must not be a redirect page
-            if len(rd_from):
-                p = np.searchsorted(rd_from, src)
-                pc = np.clip(p, 0, len(rd_from) - 1)
-                is_redir = rd_from[pc] == src
-            else:
-                is_redir = np.zeros(len(src), bool)
-            counters["src_is_redirect"] += int(is_redir.sum())
-            keep = ~is_redir
-            src, lt = src[keep], lt[keep]
-
-            # (6a) src must be an existing article
-            p = np.searchsorted(article_ids, src)
-            pc = np.clip(p, 0, len(article_ids) - 1)
-            ok_src = article_ids[pc] == src
-            counters["src_not_article"] += int((~ok_src).sum())
-            src, lt = src[ok_src], lt[ok_src]
-
-            # (3) lt_id -> title hash
-            valid_lt = (lt >= 0) & (lt < n_lt)
-            counters["target_non_ns0"] += int((~valid_lt).sum())
-            src, lt = src[valid_lt], lt[valid_lt]
-            hv = np.asarray(lt_hash)[lt] if len(lt) else lt
-            nz = hv != 0
-            counters["target_non_ns0"] += int((~nz).sum())
-            src, hv = src[nz], hv[nz]
-
-            # (4) hash -> page_id
-            if len(hv):
-                p = np.searchsorted(all_h, hv)
-                pc = np.clip(p, 0, len(all_h) - 1)
-                found = all_h[pc] == hv
-                counters["target_redlink"] += int((~found).sum())
-                src, dst = src[found], all_pid[pc[found]]
-
-                # (5) redirect resolution
-                if len(rd_from) and len(dst):
-                    p = np.searchsorted(rd_from, dst)
-                    pc = np.clip(p, 0, len(rd_from) - 1)
-                    hit = rd_from[pc] == dst
-                    if hit.any():
-                        fin = rd_final[pc]
-                        dst2 = np.where(hit, fin, dst)
-                        bad = hit & (fin == 0)
-                        counters["target_dangling_redirect"] += int(bad.sum())
-                        good = ~bad
-                        src, dst = src[good], dst2[good]
-
-                # (6b) self loops
-                sl = src == dst
-                counters["self_loops"] += int(sl.sum())
-                src, dst = src[~sl], dst[~sl]
-
-                if len(src):
-                    out = np.empty(len(src) * 2, dtype=np.int32)
-                    out[0::2] = src.astype(np.int32)
-                    out[1::2] = dst.astype(np.int32)
-                    out.tofile(fout)
-                    counters["kept"] += len(src)
-            # NOTE: `tail` (incomplete tuple remainder) is dropped here because
-            # stream_decompressed re-reads whole chunks; to stay exact we keep a
-            # module-level carry instead:
-        del chunk
         now = time.time()
         if now - last_log > log_every:
             gb = off / 1e9
@@ -159,7 +141,8 @@ def build_edges(pagelinks_gz: str, parsed_dir: str, out_bin: str, ckpt_path: str
             print(f"  edges: {gb:.2f}GB decomp, rows={counters['rows_total']:,}, "
                   f"kept={counters['kept']:,}, {speed:.0f}MB/s, {now-t0:.0f}s", flush=True)
             fout.flush()
-            write_json(ckpt_path, {"decomp_offset": off, "counters": counters, "state": "running"})
+            write_json(ckpt_path, {"decomp_offset": off - len(carry), "counters": counters,
+                                   "state": "running"})
             last_log = now
 
     fout.flush()

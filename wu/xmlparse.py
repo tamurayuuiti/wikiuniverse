@@ -12,7 +12,7 @@
     ASCII 先頭文字の ucfirst、既知の namespace/interwiki プレフィックスを除去
   blake2b64 ハッシュ -> parsed/ns0_all_hashes.npz との searchsorted join
     (miss = 赤リンク)、rd_map によるリダイレクト解決、セルフループ除去、
-    記事単位の重複排除
+    記事単位の重複排除。同じ書き方のリンク先は、担当の範囲ごとに 1 度だけ解決する
   int32 (src_page_id, dst_page_id) ペアを追記 -> graph/edges_body_directed.bin
 
 並列化: multistream 版のダンプは、約 100 ページごとの短い bz2 をつないだもの。
@@ -27,8 +27,8 @@ import bz2
 import os
 import re
 import time
-import xml.etree.ElementTree as ET
 from concurrent.futures import ProcessPoolExecutor
+from itertools import chain
 
 import numpy as np
 
@@ -191,61 +191,95 @@ def _init(parsed_dir, strip_refs):
               rd_final=rd["rd_final"], strip_refs=strip_refs)
 
 
-def _targets(text: str, c: dict) -> np.ndarray:
-    """記事の本文 → リンク先の page_id(リダイレクト解決済み。重複・自分自身を含む)。"""
-    tb = text.encode("utf-8")
+NS_RE = re.compile(rb"<ns>\s*(-?\d+)\s*</ns>")
+ID_RE = re.compile(rb"<id>\s*(\d+)\s*</id>")
+TEXT_RE = re.compile(rb"<text\b[^>]*(?<!/)>(.*?)</text>", re.S)
+CHARREF_RE = re.compile(rb"&#(?:x([0-9a-fA-F]+)|(\d+));")
+
+
+def _unescape_xml(b: bytes) -> bytes:
+    if b"&" not in b:
+        return b
+    b = b.replace(b"&lt;", b"<").replace(b"&gt;", b">").replace(b"&quot;", b'"').replace(b"&apos;", b"'")
+    b = CHARREF_RE.sub(lambda m: chr(int(m[1], 16) if m[1] else int(m[2])).encode("utf-8"), b)
+    return b.replace(b"&amp;", b"&")
+
+
+def _links(text: bytes) -> list[bytes]:
+    """本文(XML のまま)→ [[リンク]] の先の書かれ方。"""
+    tb = _unescape_xml(text)
     tb = INCLUDEONLY_RE.sub(b"", COMMENT_RE.sub(b"", NOWIKI_RE.sub(b"", tb)))
     if _W["strip_refs"]:
         tb = REF_RE.sub(b"", tb)
-    raw = LINK_RE.findall(tb)
-    c["links_found"] += len(raw)
-    hashes = []
-    for t in map(normalize_target, raw):
+    return LINK_RE.findall(tb)
+
+
+# リンク先の記事が無い理由(_resolve が page_id の代わりに返す)
+NO_TARGET, PREFIXED, REDLINK, DANGLING = 0, -1, -2, -3
+
+
+def _resolve(raw: list[bytes]) -> np.ndarray:
+    """リンク先の書かれ方 → 記事の page_id(リダイレクト解決済み)。無ければ理由の番号。"""
+    out = np.full(len(raw), NO_TARGET, np.int64)
+    at, hashes = [], []
+    for k, t in enumerate(map(normalize_target, raw)):
         if t is None:
             continue
         if _prefix_skipped(t):
-            c["links_prefixed_skipped"] += 1
+            out[k] = PREFIXED
         else:
+            at.append(k)
             hashes.append(h64(t))
     all_h, rd_from = _W["h"], _W["rd_from"]
     hv = np.array(hashes, np.uint64)
-    at = np.clip(np.searchsorted(all_h, hv), 0, len(all_h) - 1)
-    found = all_h[at] == hv
-    c["links_redlink"] += int((~found).sum())
-    dst = _W["pid"][at[found]]
-    if len(rd_from) and len(dst):
-        at = np.clip(np.searchsorted(rd_from, dst), 0, len(rd_from) - 1)
-        hit = rd_from[at] == dst
-        dst = np.where(hit, _W["rd_final"][at], dst)
-        bad = hit & (dst == 0)
-        c["links_dangling_redirect"] += int(bad.sum())
-        dst = dst[~bad]
-    return dst
+    pos = np.minimum(np.searchsorted(all_h, hv), len(all_h) - 1)
+    dst = np.where(all_h[pos] == hv, _W["pid"][pos], REDLINK)
+    if len(rd_from):
+        pos = np.minimum(np.searchsorted(rd_from, dst), len(rd_from) - 1)
+        final = _W["rd_final"][pos]
+        dst = np.where(rd_from[pos] == dst, np.where(final == 0, DANGLING, final), dst)
+    out[at] = dst
+    return out
 
 
 def _span_edges(task):
     """担当の範囲 → (int32 の (src, dst) の並び, 件数の内訳)。"""
     c = dict.fromkeys(COUNTERS, 0)
-    out = []
+    pids, links = [], []
     for raw in iter_pages(*task):
-        page = ET.fromstring(raw)
         c["pages_seen"] += 1
-        if page.findtext("ns", "").strip() != "0":
+        body = raw.find(b"<revision>")
+        head = raw[:body] if body >= 0 else raw
+        ns = NS_RE.search(head)
+        if not ns or int(ns[1]) != 0:
             c["ns_nonzero_skipped"] += 1
             continue
-        if page.find("redirect") is not None:
+        if b"<redirect" in head:
             c["redirect_pages_skipped"] += 1
             continue
         c["articles"] += 1
-        pid = int(page.findtext("id"))
-        dst = _targets(page.findtext("revision/text") or "", c)
-        other = dst[dst != pid]
-        uniq = np.unique(other)
-        c["links_self"] += len(dst) - len(other)
-        c["links_dup_within_article"] += len(other) - len(uniq)
-        c["edges_kept"] += len(uniq)
-        out.append(np.stack([np.full(len(uniq), pid), uniq], axis=1).astype(np.int32))
-    return b"".join(x.tobytes() for x in out), c
+        text = TEXT_RE.search(raw, max(body, 0))
+        pids.append(int(ID_RE.search(head)[1]))
+        links.append(_links(text[1]) if text else [])
+    flat = list(chain.from_iterable(links))
+    c["links_found"] = len(flat)
+    if not flat:
+        return b"", c
+    known = {t: k for k, t in enumerate(dict.fromkeys(flat))}
+    dst = _resolve(list(known))[np.fromiter(map(known.__getitem__, flat), np.int64, len(flat))]
+    row = np.repeat(np.arange(len(pids)), [len(x) for x in links])
+    pids = np.array(pids, np.int64)
+    for key, why in (("links_prefixed_skipped", PREFIXED), ("links_redlink", REDLINK),
+                     ("links_dangling_redirect", DANGLING)):
+        c[key] = int((dst == why).sum())
+    loops = dst == pids[row]
+    c["links_self"] = int(loops.sum())
+    keep = (dst > 0) & ~loops
+    # 記事ごとに重複を除く(記事はダンプの順、リンク先は番号の順)
+    uniq = np.unique(row[keep] << 32 | dst[keep])
+    c["links_dup_within_article"] = int(keep.sum()) - len(uniq)
+    c["edges_kept"] = len(uniq)
+    return np.stack([pids[uniq >> 32], uniq & 0xFFFFFFFF], axis=1).astype(np.int32).tobytes(), c
 
 
 def build_body_edges(xml_paths, parsed_dir: str, out_bin: str, meta_path: str,
@@ -257,7 +291,7 @@ def build_body_edges(xml_paths, parsed_dir: str, out_bin: str, meta_path: str,
     counters = dict.fromkeys(COUNTERS, 0)
     os.makedirs(os.path.dirname(out_bin), exist_ok=True)
     tmp = f"{out_bin}.tmp"      # 途中で止まったものを、完成品と間違えない
-    jobs = jobs or max(1, min(12, (os.cpu_count() or 2) - 2))
+    jobs = jobs or os.cpu_count() or 2
     with open(tmp, "wb") as fout, ProcessPoolExecutor(
             min(jobs, len(tasks)), initializer=_init,
             initargs=(str(parsed_dir), strip_refs)) as pool:

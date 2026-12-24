@@ -21,17 +21,14 @@
 共有事前計算: run 非依存の重い処理は galaxy tag 毎に1回だけ
 data/graph/local_prep/<tag>/ へ事前計算し、全ジョブ・全 run が mmap 共有する:
 
-  internal_offs.npy / internal_buf.npy  銀河内エッジのバケット(走査 pass2 相当)
-  cross_u.npy / cross_g.npy / cross_w.npy  グループ済みクロスペア
-                                        (記事, 隣接銀河, エッジ数)、
-                                        (記事, 銀河) 順にソート。セクタアンカーの
-                                        入力でもある
-  ext_deg.npy                           記事毎のクロスエッジ次数
+  internal_offs.npy / internal_buf.npy  銀河ごとに集めた銀河内エッジ(端点は
+                                        銀河の中での番号)
+  near_g.npy / near_w.npy               記事ごとの、リンクの多い隣接銀河の上位 2 つと
+                                        エッジ数(無ければ -1 と 0)。セクタアンカーの入力
+  ext_deg.npy / int_deg.npy             記事ごとの銀河外・銀河内の次数
   prep_meta.json                        来歴(スキーマ、入力のサイズ+mtime)
 
-run 依存のアンカー方向だけ cross_* から bincount 蓄積で数秒で再構築する;
-per-edge の参照実装(np.add.at)と数学的に同一(浮動小数点の加算順のみ違い、
-~1e-16)。座標はバッチ分割に対して不変: 銀河毎の数式(FR 形状、アンカーバネ、
+run 依存のアンカー方向だけ near_* と銀河の中心から作る。座標はバッチ分割に対して不変: 銀河毎の数式(FR 形状、アンカーバネ、
 弾性 prior、球内クランプ)と全 seed は分割の影響を受けず、ジョブ割当
 (id 範囲でも LPT ビンでも)はどの数式にも入らない。
 
@@ -85,11 +82,12 @@ import time
 import numpy as np
 
 
+from ..community.fullgraph import _build_graph, group_internal  # noqa: E402
 from ..dumpio import now_iso as _now, read_json, write_json  # noqa: E402,F401
 from ..paths import ACTIVE_LAYOUT_RUN, Dirs  # noqa: E402
 from ..stats import load_edges_mmap  # noqa: E402
 
-PREP_SCHEMA = 2  # v2 adds int_deg.npy (core/hub stratification input)
+PREP_SCHEMA = 3  # 3: 隣接銀河は上位 2 つだけ、銀河内エッジは銀河の中での番号で持つ
 CH = 4_000_000  # edge-scan chunk size
 
 
@@ -109,9 +107,7 @@ def _fr_unit(n: int, edges_local: np.ndarray, dim: int, seed: int,
     """
     import igraph as ig
     random.seed(seed)
-    g = ig.Graph(n=n)
-    if len(edges_local):
-        g.add_edges([(int(u), int(v)) for u, v in edges_local])
+    g = _build_graph(n, edges_local)
     coords = None
     if fr_mode == "ml" and n >= ml_threshold and len(edges_local):
         cl = g.community_multilevel()
@@ -208,13 +204,16 @@ def _prep_paths(dirs: Dirs, tag: str) -> dict:
         "dir": d,
         "offs": d / "internal_offs.npy",
         "buf": d / "internal_buf.npy",
-        "cu": d / "cross_u.npy",
-        "cg": d / "cross_g.npy",
-        "cw": d / "cross_w.npy",
+        "near_g": d / "near_g.npy",
+        "near_w": d / "near_w.npy",
         "ext": d / "ext_deg.npy",
         "int": d / "int_deg.npy",
         "meta": d / "prep_meta.json",
     }
+
+
+def _edges_path(dirs: Dirs) -> str:
+    return os.path.join(dirs.graph, "edges_undirected_unique.bin")
 
 
 def _source_stamp(memb_path: str, edges_path: str) -> dict:
@@ -229,7 +228,7 @@ def prep_is_fresh(pp: dict, memb_path: str, edges_path: str) -> bool:
     """事前計算成果物が存在し、記録された入力が現在の入力と一致するか。"""
     if not pp["meta"].exists():
         return False
-    for k in ("offs", "buf", "cu", "cg", "cw", "ext", "int"):
+    for k in ("offs", "buf", "near_g", "near_w", "ext", "int"):
         if not pp[k].exists():
             return False
     meta = read_json(pp["meta"], {}) or {}
@@ -237,20 +236,40 @@ def prep_is_fresh(pp: dict, memb_path: str, edges_path: str) -> bool:
             and meta.get("sources") == _source_stamp(memb_path, edges_path))
 
 
-def cmd_prep(dirs: Dirs, tag: str, memb_path: str, edges_path: str) -> dict:
-    """内部エッジのバケット化と銀河間エンドポイントペアのグループ化を
-    tag 毎に1回だけ行う。
+def _top_neighbours(keys: np.ndarray, n: int, G: int, rows: int = 200_000):
+    """整列した「記事 × G + 相手の銀河」の列 → (上位 2 つの銀河, そのエッジ数, 記事ごとの合計)。
 
-    グループ済みクロスペアは (記事, 隣接銀河) 関係の完全な多重度(エッジ数)を
-    保持するため、セクタアンカーは 108M エッジファイルを再走査しない。
+    エッジ数の多い順、同数なら銀河番号の小さい順。記事 rows 件ずつ数える。
     """
+    near_g = np.full((n, 2), -1, np.int32)
+    near_w = np.zeros((n, 2), np.int32)
+    total = np.zeros(n, np.int32)
+    for s in range(0, n, rows):
+        a, b = np.searchsorted(keys, [s * G, min(n, s + rows) * G])
+        if a == b:
+            continue
+        part = keys[a:b]
+        first = np.flatnonzero(np.append(True, part[1:] != part[:-1]))
+        w = np.diff(np.append(first, len(part)))
+        u, g = np.divmod(part[first], G)
+        o = np.lexsort((g, -w, u))
+        u, g, w = u[o], g[o], w[o]
+        head = np.flatnonzero(np.append(True, u[1:] != u[:-1]))
+        near_g[u[head], 0], near_w[u[head], 0] = g[head], w[head]
+        second = head[np.diff(np.append(head, len(u))) > 1] + 1
+        near_g[u[second], 1], near_w[u[second], 1] = g[second], w[second]
+        total[u[head]] = np.add.reduceat(w, head)
+    return near_g, near_w, total
+
+
+def cmd_prep(dirs: Dirs, tag: str, memb_path: str, edges_path: str) -> dict:
+    """銀河内エッジの集約と、記事ごとの隣接銀河(上位 2 つ)の集計を tag 毎に1回だけ行う。"""
     t0 = time.time()
     pp = _prep_paths(dirs, tag)
     if prep_is_fresh(pp, memb_path, edges_path):
         meta = read_json(pp["meta"], {}) or {}
         print(f"[prep] {tag}: fresh "
-              f"({meta.get('n_internal_edges', 0):,} internal edges, "
-              f"{meta.get('n_cross_rows', 0):,} cross rows) -> {pp['dir']}")
+              f"({meta.get('n_internal_edges', 0):,} internal edges) -> {pp['dir']}")
         return meta
     os.makedirs(pp["dir"], exist_ok=True)
     memb = np.load(memb_path)
@@ -258,88 +277,42 @@ def cmd_prep(dirs: Dirs, tag: str, memb_path: str, edges_path: str) -> dict:
     G = int(memb.max()) + 1
     E = load_edges_mmap(edges_path)
 
-    # ---- pass 1: internal-edge counts per galaxy + grouped cross pair keys
-    cnt = np.zeros(G, np.int64)
-    key_chunks = []
-    for i in range(0, len(E), CH):
-        blk = np.asarray(E[i:i + CH]).astype(np.int64)
-        u, v = blk[:, 0], blk[:, 1]
-        gu, gv = memb[u], memb[v]
-        same = gu == gv
-        if same.any():
-            cnt += np.bincount(gu[same], minlength=G)
-        cr = np.flatnonzero(~same)
-        if len(cr):
-            uu, vv = u[cr], v[cr]
-            guu, gvv = gu[cr], gv[cr]
-            key_chunks.append(uu * G + gvv)
-            key_chunks.append(vv * G + guu)
-        if (i // CH) % 5 == 0:
-            print(f"  prep pass1 {i + len(blk):,}/{len(E):,} "
-                  f"({100.0 * (i + len(blk)) / max(1, len(E)):.0f}%, "
-                  f"{time.time() - t0:.0f}s)", flush=True)
-    keys = np.concatenate(key_chunks) if key_chunks else np.zeros(0, np.int64)
-    del key_chunks
-    uniq, w = np.unique(keys, return_counts=True)
-    del keys
-    cu = (uniq // G).astype(np.int32)
-    cg = (uniq % G).astype(np.int32)
-    cw = w.astype(np.int32)
-    del uniq, w
-    ext = np.bincount(cu.astype(np.int64), weights=cw.astype(np.float64),
-                      minlength=n)
-    ext = np.rint(ext).astype(np.int32)
-
-    # ---- pass 2: bucket internal edges (order identical to the per-edge
-    #      reference impl: per-chunk stable sort by community + rank scatter)
-    offs = np.zeros(G + 1, np.int64)
-    offs[1:] = np.cumsum(cnt)
-    buf = np.empty((int(cnt.sum()), 2), np.int32)
-    fill = offs[:-1].copy()
-    for i in range(0, len(E), CH):
-        blk = np.asarray(E[i:i + CH])
-        u, v = blk[:, 0].astype(np.int64), blk[:, 1].astype(np.int64)
-        gu, gv = memb[u], memb[v]
-        same = gu == gv
-        if not same.any():
-            continue
-        c = gu[same]
-        us, vs = u[same].astype(np.int32), v[same].astype(np.int32)
-        oc = np.argsort(c, kind="stable")
-        cs = c[oc]
-        uniq_c, first = np.unique(cs, return_index=True)
-        uidx = np.searchsorted(uniq_c, cs)
-        rank = np.arange(len(cs)) - first[uidx]
-        pos = fill[uniq_c][uidx] + rank
-        buf[pos, 0] = us[oc]
-        buf[pos, 1] = vs[oc]
-        fill[uniq_c] += np.diff(np.append(first, len(cs)))
-        if (i // CH) % 5 == 0:
-            print(f"  prep pass2 {i + len(blk):,}/{len(E):,} "
-                  f"({100.0 * (i + len(blk)) / max(1, len(E)):.0f}%, "
-                  f"{time.time() - t0:.0f}s)", flush=True)
-    assert np.array_equal(fill, offs[1:])
-    # per-article internal degree (core/hub stratification input)
-    int_deg = (np.bincount(buf[:, 0].astype(np.int64), minlength=n)
-               + np.bincount(buf[:, 1].astype(np.int64), minlength=n))
-    int_deg = int_deg.astype(np.int32)
-
+    offs, buf = group_internal(E, memb, G, CH)
     np.save(pp["offs"], offs)
     np.save(pp["buf"], buf)
-    np.save(pp["cu"], cu)
-    np.save(pp["cg"], cg)
-    np.save(pp["cw"], cw)
+    n_int = len(buf)
+    del buf
+    print(f"  prep: internal edges {n_int:,} ({time.time() - t0:.0f}s)", flush=True)
+
+    # ---- 銀河をまたぐ辺の (記事, 相手の銀河)。両端ぶん
+    keys = np.empty(2 * (len(E) - n_int), np.int64)
+    deg = np.zeros(n, np.int64)
+    k = 0
+    for i in range(0, len(E), CH):
+        blk = np.asarray(E[i:i + CH])
+        deg += np.bincount(blk.ravel(), minlength=n)
+        g = memb.take(blk)
+        at = g[:, 0] != g[:, 1]
+        for a, b in ((0, 1), (1, 0)):
+            u = blk[at, a].astype(np.int64)
+            keys[k:k + len(u)] = u * G + g[at, b]
+            k += len(u)
+    assert k == len(keys)
+    keys.sort()
+    near_g, near_w, ext = _top_neighbours(keys, n, G)
+    del keys
+    int_deg = (deg - ext).astype(np.int32)
+    np.save(pp["near_g"], near_g)
+    np.save(pp["near_w"], near_w)
     np.save(pp["ext"], ext)
     np.save(pp["int"], int_deg)
     meta = {"schema": PREP_SCHEMA, "generated_at": _now(), "tag": tag,
             "n_articles": n, "n_galaxies": G,
-            "n_internal_edges": int(cnt.sum()),
-            "n_cross_rows": int(len(cu)),
+            "n_internal_edges": n_int,
             "sources": _source_stamp(memb_path, edges_path),
             "secs": round(time.time() - t0, 1)}
     write_json(pp["meta"], meta)
-    print(f"[prep] {tag}: {int(cnt.sum()):,} internal edges, "
-          f"{len(cu):,} grouped cross rows ({meta['secs']}s) -> {pp['dir']}")
+    print(f"[prep] {tag}: {n_int:,} internal edges ({meta['secs']}s) -> {pp['dir']}")
     return meta
 
 
@@ -362,31 +335,27 @@ def load_prep(pp: dict) -> dict:
     return {
         "offs": np.load(pp["offs"], mmap_mode="r"),
         "buf": np.load(pp["buf"], mmap_mode="r"),
-        "cu": np.load(pp["cu"], mmap_mode="r"),
-        "cg": np.load(pp["cg"], mmap_mode="r"),
-        "cw": np.load(pp["cw"], mmap_mode="r"),
+        "near_g": np.load(pp["near_g"], mmap_mode="r"),
+        "near_w": np.load(pp["near_w"], mmap_mode="r"),
         "ext": np.load(pp["ext"], mmap_mode="r"),
         "int": np.load(pp["int"], mmap_mode="r"),
     }
 
 
-def build_anchors(prep: dict, memb: np.ndarray, centers: np.ndarray,
-                  n: int) -> np.ndarray:
-    """記事毎のアンカーベクトル = グループ済みクロスペアの
-    w * unit(centre[隣接] - centre[自銀河]) の総和。チャンク処理 +
-    bincount 蓄積(per-edge の np.add.at と数学的に同一で ~4倍速い)。"""
-    cu, cg, cw = prep["cu"], prep["cg"], prep["cw"]
+def build_anchors(E, memb: np.ndarray, centers: np.ndarray) -> np.ndarray:
+    """記事毎のアンカーベクトル = 銀河をまたぐ全リンクの、相手の銀河への単位ベクトルの総和。"""
+    n = len(memb)
     anchor = np.zeros((n, 3), np.float64)
-    own = memb[cu]
-    for i in range(0, len(cu), CH):
-        sl = slice(i, min(i + CH, len(cu)))
-        d = centers[cg[sl].astype(np.int64)] - centers[own[sl].astype(np.int64)]
-        dn = d / np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-9)
-        wv = cw[sl].astype(np.float64)
-        u64 = cu[sl].astype(np.int64)
+    for i in range(0, len(E), CH):
+        blk = np.asarray(E[i:i + CH])
+        g = memb.take(blk)
+        at = g[:, 0] != g[:, 1]
+        blk, g = blk[at], g[at]
+        d = centers[g[:, 1]] - centers[g[:, 0]]
+        d /= np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-9)
         for dim in range(3):
-            anchor[:, dim] += np.bincount(u64, weights=wv * dn[:, dim],
-                                          minlength=n)
+            anchor[:, dim] += (np.bincount(blk[:, 0], weights=d[:, dim], minlength=n)
+                               - np.bincount(blk[:, 1], weights=d[:, dim], minlength=n))
     return anchor
 
 
@@ -400,32 +369,18 @@ def build_anchor_dirs(prep: dict, memb: np.ndarray, centers: np.ndarray,
     重量のシェア = バネの強さ(リンクが分散した「コスモポリタン」記事は
     弱い引きで内部に留まる)。「全クロスリンクの単位ベクトル総和」方式
     (--anchor-mode sum として保持)では逆向きリンクが相殺し、多方向の記事が
-    アンカーを完全に失う問題を解決する。ソート済みグループクロスペア上の
-    ベクトル化: (記事, 重量降順) の argsort 1 回 + セグメント先頭で処理する。
+    アンカーを完全に失う問題を解決する。
     """
-    cu, cg, cw = prep["cu"], prep["cg"], prep["cw"]
     dirv = np.zeros((n, 3))
     conf = np.zeros(n)
-    if len(cu) == 0:
-        return dirv, conf
-    wmax = int(cw.max())
-    keys = cu.astype(np.int64) * (wmax + 1) + (wmax - cw.astype(np.int64))
-    ordw = np.argsort(keys, kind="stable")
-    cu_s, cg_s, cw_s = cu[ordw], cg[ordw], cw[ordw]
-    starts = np.concatenate([[0], np.flatnonzero(np.diff(cu_s) != 0) + 1])
-    ends = np.concatenate([starts[1:], [len(cu_s)]])
-    i1 = starts
-    i2 = np.where(ends - starts > 1, starts + 1, -1)
-    safe2 = np.maximum(i2, 0)
-    u1 = cu_s[i1].astype(np.int64)
-    w1 = cw_s[i1].astype(np.float64)
-    w2 = np.where(i2 >= 0, cw_s[safe2], 0).astype(np.float64)
-    g1 = cg_s[i1].astype(np.int64)
-    g2 = np.where(i2 >= 0, cg_s[safe2], 0).astype(np.int64)
+    near_g, near_w = np.asarray(prep["near_g"]), np.asarray(prep["near_w"])
+    u1 = np.flatnonzero(near_g[:, 0] >= 0)
+    g1, g2 = near_g[u1, 0], near_g[u1, 1]
+    w1, w2 = near_w[u1].astype(np.float64).T
     own = memb[u1]
     d1 = centers[g1] - centers[own]
     d1 /= np.maximum(np.linalg.norm(d1, axis=1, keepdims=True), 1e-9)
-    blend = (i2 >= 0) & (w2 >= ratio * w1)
+    blend = (g2 >= 0) & (w2 >= ratio * w1)
     d2 = centers[g2] - centers[own]
     d2 /= np.maximum(np.linalg.norm(d2, axis=1, keepdims=True), 1e-9)
     vec = w1[:, None] * d1 + np.where(blend[:, None], w2[:, None] * d2, 0.0)
@@ -437,13 +392,13 @@ def build_anchor_dirs(prep: dict, memb: np.ndarray, centers: np.ndarray,
     return dirv, conf
 
 
-def run_anchors(prep: dict, memb: np.ndarray, centers: np.ndarray, mode: str,
-                ratio: float) -> dict:
+def run_anchors(prep: dict, edges_path: str, memb: np.ndarray, centers: np.ndarray,
+                mode: str, ratio: float) -> dict:
     """この座標 run のアンカー(全記事ぶん)。銀河中心に依存するので run ごとに作る。"""
     if mode == "sector":
         dirv, conf = build_anchor_dirs(prep, memb, centers, len(memb), ratio=ratio)
         return {"dir": dirv, "conf": conf}
-    return {"sum": build_anchors(prep, memb, centers, len(memb))}
+    return {"sum": build_anchors(load_edges_mmap(edges_path), memb, centers)}
 
 
 def _shared_anchor(job_spec: str, key: str) -> str:
@@ -463,13 +418,12 @@ def share_anchors(dirs: Dirs, tag: str, lay_dir: str, par_dir: str, mode: str,
                   ratio: float) -> None:
     """アンカーを作ってジョブのディレクトリへ置く。
 
-    全記事のクロスペア(数千万行)の並べ替えなので、ジョブごとに作ると時間も
-    メモリもジョブ数倍になる。
+    全記事ぶんの計算なので、ジョブごとに作ると時間もメモリもジョブ数倍になる。
     """
     memb = np.load(dirs.community_full / f"membership_{tag}.npy")
     centers, _ = load_centers(lay_dir)
-    for k, v in run_anchors(load_prep(_prep_paths(dirs, tag)), memb, centers,
-                            mode, ratio).items():
+    for k, v in run_anchors(load_prep(_prep_paths(dirs, tag)), _edges_path(dirs), memb,
+                            centers, mode, ratio).items():
         np.save(_shared_anchor(os.path.join(par_dir, "x"), k), v)
 
 
@@ -606,7 +560,7 @@ def main(a=None):
     t0 = time.time()
 
     memb_path = str(dirs.community_full / f"membership_{a.galaxy_tag}.npy")
-    edges_path = os.path.join(dirs.graph, "edges_undirected_unique.bin")
+    edges_path = _edges_path(dirs)
     memb = np.load(memb_path)
     n = len(memb)
     G = int(memb.max()) + 1
@@ -666,13 +620,11 @@ def main(a=None):
             anchors = {k: np.load(_shared_anchor(a.job_spec, k), mmap_mode="r")
                        for k in (("dir", "conf") if a.anchor_mode == "sector" else ("sum",))}
         else:
-            print(f"[local] building {a.anchor_mode} anchors from "
-                  f"{len(prep['cu']):,} grouped cross rows ...", flush=True)
-            anchors = run_anchors(prep, memb, centers, a.anchor_mode, a.sector_ratio)
+            anchors = run_anchors(prep, edges_path, memb, centers, a.anchor_mode,
+                                  a.sector_ratio)
         anchor, anchor_dir, anchor_conf = (anchors.get(k) for k in ("sum", "dir", "conf"))
         anchor_secs = round(time.time() - ta, 1)
-        print(f"[local] anchors from prep ({len(prep['cu']):,} grouped rows) "
-              f"in {anchor_secs}s", flush=True)
+        print(f"[local] {a.anchor_mode} anchors in {anchor_secs}s", flush=True)
 
     # parallel jobs report progress/telemetry through side files (their stdout
     # belongs to a log file; the launcher polls the .progress line)
@@ -709,10 +661,7 @@ def main(a=None):
         if ng == 1:
             pos_g = np.zeros((1, 3))
         else:
-            le = np.asarray(buf[offs[g]:offs[g + 1]])
-            loc = np.stack([np.searchsorted(members, le[:, 0].astype(np.int64)),
-                            np.searchsorted(members, le[:, 1].astype(np.int64))],
-                           axis=1).astype(np.int32)
+            loc = np.asarray(buf[offs[g]:offs[g + 1]], np.int32)
             fr = _fr_unit(ng, loc, 3, a.seed + g, fr_mode=a.fr_mode,
                           ml_threshold=a.ml_threshold, ml_niter=a.ml_niter,
                           stats=fr_stats, fr_norm=a.fr_norm)
