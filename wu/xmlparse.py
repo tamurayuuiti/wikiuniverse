@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import bz2
+import io
 import os
 import re
 import time
@@ -34,6 +35,11 @@ import numpy as np
 
 from .dumpio import write_json
 from .sqlparse import h64
+
+try:
+    import indexed_bzip2
+except ImportError:         # 標準の bz2 で同じ結果になる(build_body_edges が警告する)
+    indexed_bzip2 = None
 
 # ---- namespace prefix skip list (built programmatically; correctness comes
 # ---- from the hash join anyway - unknown prefixed targets simply miss and
@@ -143,6 +149,30 @@ def _streams(f, start: int):
         pos += used
 
 
+def _decompressed(path: str, f, start: int, end: int):
+    """[start, end) で始まる bz2 をまとめて解き、続けて end 以降の bz2 を順に解く。
+
+    返り値は _streams と同じ(前半の位置は、すべて start とする)。
+    """
+    size = os.fstat(f.fileno()).st_size
+    stop = _find_stream(f, end, size) if end < size else -1
+    if stop < 0:
+        stop = size
+    f.seek(start)
+    raw = path if (start, stop) == (0, size) else io.BytesIO(f.read(stop - start))
+    with indexed_bzip2.open(raw, parallelization=1) as z:
+        while True:
+            try:
+                data = z.read(READ)
+            except RuntimeError as e:       # 途中で切れている・検査値が合わない
+                raise EOFError(f"bz2 を解けません(位置 {start:,}〜{stop:,}): {e}") from e
+            if not data:
+                break
+            yield start, data
+    if stop < size:
+        yield from _streams(f, stop)
+
+
 def iter_pages(path: str, start: int, end: int):
     """[start, end) で始まる bz2 の中で始まるページを、<page>…</page> のまま返す。"""
     with open(path, "rb") as f:
@@ -150,7 +180,8 @@ def iter_pages(path: str, start: int, end: int):
         if first < 0:
             return
         buf = b""
-        for pos, data in _streams(f, first):
+        for pos, data in (_decompressed(path, f, first, end) if indexed_bzip2
+                          else _streams(f, first)):
             # 担当の範囲を過ぎたら、始まっているページの続きだけを読む。始まりの印が
             # ちょうど切れ目にかかることもあるので、「<」以降が残る限りは続ける。
             if pos >= end:
@@ -289,6 +320,9 @@ def build_body_edges(xml_paths, parsed_dir: str, out_bin: str, meta_path: str,
     tasks = [(str(p), a, min(a + span, size)) for p in xml_paths
              for size in [os.path.getsize(p)] for a in range(0, size, span)]
     counters = dict.fromkeys(COUNTERS, 0)
+    if indexed_bzip2 is None:
+        print("[body] 警告: indexed_bzip2 が無いため、標準の bz2 で解凍します(結果は同じで、"
+              "遅くなります。pip install -r requirements.txt で入ります)", flush=True)
     os.makedirs(os.path.dirname(out_bin), exist_ok=True)
     tmp = f"{out_bin}.tmp"      # 途中で止まったものを、完成品と間違えない
     jobs = jobs or os.cpu_count() or 2
