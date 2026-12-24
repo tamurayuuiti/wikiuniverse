@@ -8,6 +8,7 @@ import { Camera } from '../src/space/camera.ts'
 import { rgb, sway } from '../src/space/color.ts'
 import { arrange } from '../src/space/constellation.ts'
 import { brightest, ranges } from '../src/space/cull.ts'
+import { Taken } from '../src/space/labels.ts'
 import { LIMIT, Rig, eyeOf, flightAt, planFlight } from '../src/space/rig.ts'
 
 const near = (a, b, tol = 1e-6) => assert.ok(Math.abs(a - b) <= tol, `${a} != ${b}`)
@@ -236,4 +237,24 @@ test('色: 振らなければ元の色のまま、振っても範囲に収まる
     sway(rgb(hex), -0.0).forEach((x, i) => assert.ok(x >= 0 && x <= 1 && Math.abs(x - rgb(hex)[i]) < 0.06))
     for (const v of [-0.5, 0.5]) sway(rgb(hex), v).forEach(x => assert.ok(x >= 0 && x <= 1))
   }
+})
+
+test('題名の重なり: 帯に分けて調べても、総当たりと同じ答えになる', () => {
+  let seed = 11
+  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647
+  const taken = new Taken()
+  const all = []
+  let hits = 0
+  for (let k = 0; k < 600; k++) {
+    const [x, y] = [rnd() * 1400 - 60, rnd() * 900 - 60]
+    const b = [x, y, x + 20 + rnd() * 160, y + 10 + rnd() * (k % 20 ? 30 : 500)]
+    const want = all.some(a => b[0] < a[2] && b[2] > a[0] && b[1] < a[3] && b[3] > a[1])
+    assert.equal(taken.hits(...b), want)
+    if (want) hits++
+    else {
+      taken.add(...b)
+      all.push(b)
+    }
+  }
+  assert.ok(hits > 100 && all.length > 50, `重なり ${hits} 件`)
 })
