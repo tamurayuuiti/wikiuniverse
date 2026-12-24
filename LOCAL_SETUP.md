@@ -167,8 +167,8 @@ python -m wu --base data run stats
 | `data/graph/edges_ns0.bin` サイズ | 1,139,569,272 B |
 | 平均次数 / 最大次数 | 93.9 / 421,728(日本) |
 
-`edges` は **チェックポイント付き**(`data/graph/edges_checkpoint.json`)なので、中断したら
-同じコマンドを再実行すれば続きから進む。
+`edges` を中断したら、`python -m wu run edges --force` で最初から作り直す(全量で約 25 秒)。
+`--force` を付けないと、途中までのファイルが「生成物あり」とみなされてスキップされる。
 
 ## 5. サブセット検証の再現(小規模・任意)
 
