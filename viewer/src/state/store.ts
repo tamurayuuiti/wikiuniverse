@@ -9,6 +9,16 @@ import { create } from 'zustand'
 import type { Article, Brief, Plan, Stop } from '@/data/api'
 import type { Atlas } from '@/data/atlas'
 
+/** 記事の眺め。行き先が決まった時点で見せ、中身(関連記事など)は届いたら足す。 */
+export interface ArticleScene {
+  kind: 'article'
+  /** 題名は、星を直に選んだときは少し遅れて届く(それまで空)。 */
+  article: Brief
+  detail: Article | null
+  /** 中身を読めなかった。 */
+  lost?: boolean
+}
+
 /** 航路の眺め。at = いまいる駅(-1 は、出発前に全体を眺めているところ)。 */
 export interface RouteScene {
   kind: 'route'
@@ -20,7 +30,7 @@ export interface RouteScene {
 export type Scene =
   | { kind: 'universe'; stay?: boolean } // stay = 視点を動かさずに選択だけ外した
   | { kind: 'galaxy'; gal: number }
-  | { kind: 'article'; article: Article }
+  | ArticleScene
   | RouteScene
 
 export type Hover =

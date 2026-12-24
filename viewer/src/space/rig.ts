@@ -4,6 +4,7 @@
 // 責務:
 // - 回転 / 平行移動 / カーソルへ寄るズームの入力を、慣性つきで視点へ反映する
 // - 2 つの視点を結ぶ飛行(遠い目的地へは、いったん引いてから寄る)
+// - 飛行の途中での行き先の変更(速さを途切れさせずに、新しい飛行へ乗り移る)
 //
 // 注意:
 // - 宇宙の上方向は +z。
@@ -22,6 +23,8 @@ export interface View {
 export const LIMIT = { min: 0.25, max: 5200, pitch: 1.5 } as const
 
 const NEAR = 2e-5
+/** 途中で行き先が変わったとき、新しい飛行へ乗り移る時間(秒)。 */
+const SWITCH = 0.7
 
 const clamp = (x: number, a: number, b: number): number => Math.min(b, Math.max(a, x))
 const ease = (t: number): number => t * t * t * (t * (t * 6 - 15) + 10)
@@ -96,11 +99,50 @@ export function flightAt(f: Flight, t: number): View {
   }
 }
 
+const between = (a: View, b: View, k: number): View => ({
+  target: a.target.map((x, i) => x + (b.target[i] - x) * k) as Vec3,
+  dist: Math.exp(Math.log(a.dist) + Math.log(b.dist / a.dist) * k),
+  yaw: a.yaw + (b.yaw - a.yaw) * k,
+  pitch: a.pitch + (b.pitch - a.pitch) * k,
+})
+
+/** 進行中の飛行。old = 乗り移る前の飛行(乗り移り終えるまで、並べて進めて混ぜる)。 */
+class Leg {
+  readonly plan: Flight
+  t: number
+  private old: Leg | null
+  private mixed = 0
+
+  constructor(plan: Flight, t = 0, old: Leg | null = null) {
+    this.plan = plan
+    this.t = t
+    this.old = old
+  }
+
+  /** 残りの時間(秒)。 */
+  get rest(): number {
+    return (1 - this.t) * this.plan.secs
+  }
+
+  step(dt: number): View {
+    this.t += dt / this.plan.secs
+    const v = flightAt(this.plan, this.t)
+    if (!this.old) return v
+    this.mixed += dt / SWITCH
+    if (this.mixed >= 1) {
+      this.old = null
+      return v
+    }
+    return between(this.old.step(dt), v, ease(this.mixed))
+  }
+}
+
 export class Rig {
   view: View
   private goal: View
-  private flight: Flight | null = null
-  private t = 0
+  private flight: Leg | null = null
+  /** 着いてから加える、注視点のわずかなずれ。 */
+  private late: Vec3 | null = null
   private onArrive: (() => void) | null = null
 
   constructor(v: View) {
@@ -119,7 +161,7 @@ export class Rig {
 
   /** 飛行の横移動の進み具合(飛んでいなければ 1)。 */
   get progress(): number {
-    return this.flight ? travel(this.t) : 1
+    return this.flight ? travel(this.flight.t) : 1
   }
 
   flyTo(to: Partial<View>, onArrive?: () => void, instant = false): void {
@@ -132,8 +174,28 @@ export class Rig {
       this.arrive()
       return
     }
-    this.flight = planFlight(this.view, dest)
-    this.t = 0
+    this.flight = new Leg(planFlight(this.view, dest), 0, this.flight)
+    this.late = null
+  }
+
+  /** 飛行の途中なら、残りの時間で新しい行き先へ着くようにする。間に合わなければ、改めて飛ぶ。 */
+  redirect(to: Partial<View>, instant = false): void {
+    const f = this.flight
+    if (!f || f.rest < SWITCH) {
+      this.flyTo(to, this.onArrive ?? undefined, instant)
+      return
+    }
+    this.flight = new Leg(planFlight(f.plan.from, { ...f.plan.to, ...to }), f.t, f)
+    if (this.flight.rest < SWITCH) this.flight = new Leg(planFlight(this.view, { ...f.plan.to, ...to }), 0, f)
+  }
+
+  /** 見ている星の位置が d だけ直ったので、注視点も合わせる(到着の時刻は変えない)。 */
+  nudge(d: Vec3): void {
+    const add = (v: Vec3): Vec3 => v.map((x, i) => x + d[i]) as Vec3
+    const f = this.flight
+    if (!f) this.goal = { ...this.goal, target: add(this.goal.target) }
+    else if (f.rest < SWITCH) this.late = add(this.late ?? [0, 0, 0])
+    else this.flight = new Leg({ ...f.plan, to: { ...f.plan.to, target: add(f.plan.to.target) } }, f.t, f)
   }
 
   /** 利用者が触れたら飛行を止め、その場から操作できるようにする。 */
@@ -181,11 +243,12 @@ export class Rig {
 
   update(dt: number): void {
     if (this.flight) {
-      this.t += dt / this.flight.secs
-      this.view = flightAt(this.flight, this.t)
-      if (this.t >= 1) {
+      this.view = this.flight.step(dt)
+      if (this.flight.t >= 1) {
         this.flight = null
         this.goal = { ...this.view }
+        if (this.late) this.nudge(this.late)
+        this.late = null
         this.arrive()
       }
       return

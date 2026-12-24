@@ -12,7 +12,7 @@ import { fetchReason } from '@/data/reason'
 import { LICENSE_URL } from '@/data/wiki'
 import { stopsOf, useStore } from '@/state/store'
 import type { RouteScene } from '@/state/store'
-import { openArticle, pickOption, seekNear, seekOthers, setPlaying, setPreview, visitStop } from '@/state/voyage'
+import { openArticle, openRoute, pickOption, seekNear, seekOthers, setPlaying, setPreview, visitStop } from '@/state/voyage'
 import { Card, Lead } from './Card'
 
 const tone = (color: string): CSSProperties => ({ '--c': color }) as CSSProperties
@@ -82,16 +82,27 @@ export function RouteCard({ atlas, scene }: { atlas: Atlas; scene: RouteScene })
   useEffect(() => {
     row.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
   }, [at])
+  const color = fieldOf(atlas, (here ?? stops[0]).galaxy).color
+  const title = <h1>{plan.from.title}<em>から</em>{plan.to.title}<em>まで</em></h1>
+  if (plan.yet) {
+    return (
+      <Card color={color} label="航路">
+        {title}
+        {plan.yet === 'seeking' ? <p className="sub soon" role="status" data-wait>道を探しています</p>
+          : <div className="acts"><button onClick={() => void openRoute(plan.from, plan.to)}>もう一度探す</button></div>}
+      </Card>
+    )
+  }
   return (
-    <Card color={fieldOf(atlas, (here ?? stops[0]).galaxy).color} label="航路">
-      <h1>{plan.from.title}<em>から</em>{plan.to.title}<em>まで</em></h1>
+    <Card color={color} label="航路">
+      {title}
       <p className="sub">{end ? `リンクを ${stops.length - 1} 回たどって着きました` : `リンクを ${stops.length - 1} 回たどると着きます`}</p>
       <div className="acts">
         <button className="main" onClick={() => setPlaying(!playing)}>
           {at < 0 ? '出発する' : playing ? '止める' : end ? 'もう一度たどる' : '進む'}
         </button>
         {here && <button onClick={() => visitStop(-1)}>全体を見る</button>}
-        {here && <button onClick={() => void openArticle(here.id)}>この記事で降りる</button>}
+        {here && <button onClick={() => void openArticle(here)}>この記事で降りる</button>}
       </div>
       {!here && (plan.options.length > 1 || seekable) && (
         <>

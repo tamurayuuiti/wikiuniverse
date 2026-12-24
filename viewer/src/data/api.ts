@@ -54,6 +54,8 @@ export interface Plan {
   from: Brief
   to: Brief
   options: Option[]
+  /** 最短の道がまだ分からない: 探している途中か、探せなかった(options は両端だけの仮のもの)。 */
+  yet?: 'seeking' | 'lost'
   /** 別の道を探したか(静的サイト版だけ。サーバは最初からすべての道を返す)。 */
   others?: 'unasked' | 'seeking' | 'done'
 }
@@ -61,17 +63,19 @@ export interface Plan {
 export interface Api {
   /** early には、答えがそろう前に分かっている分を渡す(静的サイト版だけ)。 */
   search: (q: string, signal?: AbortSignal, early?: (hits: SearchHit[]) => void) => Promise<SearchHit[]>
-  article: (id: number) => Promise<Article>
+  article: (id: number, signal?: AbortSignal) => Promise<Article>
   lookup: (title: string) => Promise<Brief>
   titles: (galaxy: number) => Promise<string[]>
   brief: (id: number) => Promise<Brief>
   /** 道の一覧。静的サイト版では最短の道だけを返す(ほかの道は読む量が多いので、others と near で探す)。 */
-  routes: (from: number, to: number) => Promise<Option[]>
+  routes: (from: number, to: number, signal?: AbortSignal) => Promise<Option[]>
   /** 別の道と、有名な記事を通らない道。first = 最短の道。見つかるたびに、そこまでの一覧を found へ渡す。 */
   others?: (from: number, to: number, first: number[], found: (o: Option[]) => void, signal: AbortSignal) => Promise<Option[]>
   /** 話題をつたう道を探す。known より良い道が無ければ null。サーバは routes で一緒に返す。 */
   near?: (from: number, to: number, known: number[][]) => Promise<Option | null>
   picks: (n: number, known?: boolean) => Promise<Brief[]>
+  /** この記事を出発地とする航路に要るものを、先に読んでおく(静的サイト版だけ)。 */
+  prepare?: (from: number) => void
 }
 
 async function call<T>(path: string, params: Record<string, string | number>, signal?: AbortSignal): Promise<T> {
@@ -86,11 +90,11 @@ async function call<T>(path: string, params: Record<string, string | number>, si
 
 const serverApi: Api = {
   search: (q, signal) => call('search', { q, limit: 8 }, signal),
-  article: id => call('article', { id }),
+  article: (id, signal) => call('article', { id }, signal),
   lookup: title => call('lookup', { title }),
   titles: galaxy => call('titles', { galaxy }),
   brief: id => call('brief', { id }),
-  routes: (from, to) => call('routes', { from, to }),
+  routes: (from, to, signal) => call('routes', { from, to }, signal),
   picks: (n, known = false) => call('picks', { n, known: known ? 1 : 0 }),
 }
 

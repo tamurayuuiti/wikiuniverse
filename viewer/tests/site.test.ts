@@ -64,8 +64,15 @@ test('星の位置: 明るい順に届いた分だけが置かれ、残りは未
 test('通信: 要る範囲だけを読む', async () => {
   const asked: string[] = []
   serve(asked, r => new Response(FILE.slice(r![0], r![1] + 1), { status: 206 }))
+  const plain = globalThis.fetch
+  let cache: RequestCache | undefined
+  globalThis.fetch = (url, init) => {
+    cache = init?.cache
+    return plain(url, init)
+  }
   assert.deepEqual([...(await reader('/')('a.bin', 10, 13))], [10, 11, 12])
   assert.deepEqual(asked, ['範囲'])
+  assert.equal(cache, 'no-store') // 通すと、同じファイルへの並行した要求が 1 件ずつになる
 })
 
 test('通信: 部分取得に応えない配信先や、圧縮された部分には、全体を 1 度だけ読んで応じる', async () => {
