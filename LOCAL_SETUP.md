@@ -50,7 +50,7 @@ wikiuniverse/
 │   │                       #   本文次数比較ツール(canonical チェーン外)
 │   └── cli.py              #   python -m wu <sub>(serve/stages/plan/run + subset-id/subset-bfs/analyze)
 ├── tests/                  # スクリプト式テスト 12 本 + fixture.py(共有合成データ)
-├── viewer/                 # React+TS+three ビューア
+├── viewer/                 # React+TS+WebGL2 ビューア
 ├── notebooks/poc_colab.ipynb  # Colab 実行版 PoC(閲覧用)
 └── results/SUMMARY.md      # ★ 評価レポート(最新状態・テーマ別)
 ```

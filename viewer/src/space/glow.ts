@@ -9,15 +9,19 @@
 //   何万もの星が重なる場所も、白い塊にならず分野の色のまま見える。
 // - にじみは 1/4 と 1/16 の解像度で作る(内蔵 GPU でも負担にならない)。
 
-import * as THREE from 'three'
+import { Program, allowHalfFloat } from './gl'
+import type { GL } from './gl'
 
 const QUAD = /* glsl */ `
 out vec2 vUv;
-void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`
+void main() {
+  // 画面を覆う 1 枚の三角形(頂点データは要らない)。
+  vUv = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2.0;
+  gl_Position = vec4(vUv * 2.0 - 1.0, 0.0, 1.0);
+}`
 
 // 1/4 への縮小。4x4 画素を均等に拾い、孤立した星がちらつきや筋にならないようにする。
 const SHRINK = /* glsl */ `
-precision highp float;
 in vec2 vUv;
 out vec4 color;
 uniform sampler2D tex;
@@ -29,7 +33,6 @@ void main() {
 }`
 
 const BLUR = /* glsl */ `
-precision highp float;
 in vec2 vUv;
 out vec4 color;
 uniform sampler2D tex;
@@ -43,7 +46,6 @@ void main() {
 }`
 
 const DEVELOP = /* glsl */ `
-precision highp float;
 in vec2 vUv;
 out vec4 color;
 uniform sampler2D tex;
@@ -66,91 +68,105 @@ void main() {
   color = vec4(rgb + (noise(gl_FragCoord.xy) - 0.5) / 200.0, 1.0);
 }`
 
-export class Glow {
-  readonly target: THREE.WebGLRenderTarget
-  private readonly small: THREE.WebGLRenderTarget[]
-  private readonly scene = new THREE.Scene()
-  private readonly cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1)
-  private readonly quad: THREE.Mesh
-  private readonly shrink: THREE.ShaderMaterial
-  private readonly blur: THREE.ShaderMaterial
-  private readonly develop: THREE.ShaderMaterial
-  private readonly renderer: THREE.WebGLRenderer
+interface Target {
+  tex: WebGLTexture
+  fbo: WebGLFramebuffer
+  w: number
+  h: number
+}
 
-  constructor(renderer: THREE.WebGLRenderer) {
-    this.renderer = renderer
-    const rt = (): THREE.WebGLRenderTarget =>
-      new THREE.WebGLRenderTarget(1, 1, {
-        type: THREE.HalfFloatType,
-        depthBuffer: false,
-        minFilter: THREE.LinearFilter,
-        magFilter: THREE.LinearFilter,
-      })
-    this.target = rt()
-    this.small = [rt(), rt(), rt(), rt()]
-    const make = (frag: string, uniforms: Record<string, THREE.IUniform>): THREE.ShaderMaterial =>
-      new THREE.ShaderMaterial({
-        glslVersion: THREE.GLSL3,
-        vertexShader: QUAD,
-        fragmentShader: frag,
-        uniforms,
-        depthTest: false,
-        depthWrite: false,
-      })
-    this.shrink = make(SHRINK, { tex: { value: null }, dir: { value: new THREE.Vector2() } })
-    this.blur = make(BLUR, { tex: { value: null }, dir: { value: new THREE.Vector2() } })
-    this.develop = make(DEVELOP, {
-      tex: { value: this.target.texture },
-      near: { value: this.small[0].texture },
-      wide: { value: this.small[2].texture },
-      exposure: { value: 1 },
-      aspect: { value: 1 },
-    })
-    this.quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.blur)
-    this.scene.add(this.quad)
+export class Glow {
+  private readonly gl: GL
+  /** 星の光を足し合わせる先と、にじみの作業用(1/4 が 2 枚、1/16 が 2 枚)。 */
+  private readonly target: Target
+  private readonly small: Target[]
+  private readonly shrink: Program
+  private readonly blur: Program
+  private readonly develop: Program
+
+  constructor(gl: GL) {
+    this.gl = gl
+    allowHalfFloat(gl)
+    const open = (): Target => {
+      const tex = gl.createTexture()
+      const fbo = gl.createFramebuffer()
+      gl.bindTexture(gl.TEXTURE_2D, tex)
+      for (const k of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, k, gl.LINEAR)
+      for (const k of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, k, gl.CLAMP_TO_EDGE)
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
+      return { tex, fbo, w: 0, h: 0 }
+    }
+    this.target = open()
+    this.small = [open(), open(), open(), open()]
+    this.shrink = new Program(gl, QUAD, SHRINK)
+    this.blur = new Program(gl, QUAD, BLUR)
+    this.develop = new Program(gl, QUAD, DEVELOP)
   }
 
   resize(w: number, h: number): void {
-    this.target.setSize(w, h)
-    const s = (k: number, d: number): void =>
-      this.small[k].setSize(Math.max(1, Math.round(w / d)), Math.max(1, Math.round(h / d)))
-    s(0, 4)
-    s(1, 4)
-    s(2, 16)
-    s(3, 16)
-    this.develop.uniforms.aspect.value = w / Math.max(1, h)
+    const { gl } = this
+    const size = (t: Target, d: number): void => {
+      const [tw, th] = [w, h].map(x => Math.max(1, Math.round(x / d)))
+      if (t.w === tw && t.h === th) return
+      t.w = tw
+      t.h = th
+      gl.bindTexture(gl.TEXTURE_2D, t.tex)
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, tw, th, 0, gl.RGBA, gl.HALF_FLOAT, null)
+    }
+    size(this.target, 1)
+    this.small.forEach((t, i) => size(t, i < 2 ? 4 : 16))
   }
 
-  private pass(
-    mat: THREE.ShaderMaterial, from: THREE.WebGLRenderTarget, to: THREE.WebGLRenderTarget, x: number, y: number,
-  ): void {
-    this.quad.material = mat
-    mat.uniforms.tex.value = from.texture
-    ;(mat.uniforms.dir.value as THREE.Vector2).set(x / from.width, y / from.height)
-    this.renderer.setRenderTarget(to)
-    this.renderer.render(this.scene, this.cam)
+  /** 光を足し合わせ始める(この後に描いたものが現像される)。 */
+  begin(): void {
+    const { gl, target } = this
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo)
+    gl.viewport(0, 0, target.w, target.h)
+    gl.clearColor(0, 0, 0, 0)
+    gl.clear(gl.COLOR_BUFFER_BIT)
+  }
+
+  private pass(p: Program, from: Target, to: Target, x: number, y: number): void {
+    const { gl } = this
+    p.use()
+    gl.uniform2f(p.loc('dir'), x / from.w, y / from.h)
+    gl.bindTexture(gl.TEXTURE_2D, from.tex)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, to.fbo)
+    gl.viewport(0, 0, to.w, to.h)
+    gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.COLOR_ATTACHMENT0]) // 全面を描き直すので、前の中身は要らない
+    gl.drawArrays(gl.TRIANGLES, 0, 3)
   }
 
   present(exposure: number): void {
+    const { gl, develop: p, target } = this
     const [a, b, c, d] = this.small
-    this.pass(this.shrink, this.target, a, 1, 1)
+    this.pass(this.shrink, target, a, 1, 1)
     this.pass(this.blur, a, b, 1, 0)
     this.pass(this.blur, b, a, 0, 1)
     this.pass(this.shrink, a, c, 1, 1)
     this.pass(this.blur, c, d, 1, 0)
     this.pass(this.blur, d, c, 0, 1)
-    this.quad.material = this.develop
-    this.develop.uniforms.exposure.value = exposure
-    this.renderer.setRenderTarget(null)
-    this.renderer.render(this.scene, this.cam)
+    p.use()
+    gl.uniform1f(p.loc('exposure'), exposure)
+    gl.uniform1f(p.loc('aspect'), target.w / target.h)
+    ;[['tex', target], ['near', a], ['wide', c]].forEach(([name, t], i) => {
+      gl.uniform1i(p.loc(name as string), i)
+      gl.activeTexture(gl.TEXTURE0 + i)
+      gl.bindTexture(gl.TEXTURE_2D, (t as Target).tex)
+    })
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight)
+    gl.drawArrays(gl.TRIANGLES, 0, 3)
   }
 
   dispose(): void {
-    this.target.dispose()
-    this.small.forEach(t => t.dispose())
-    this.shrink.dispose()
-    this.blur.dispose()
-    this.develop.dispose()
-    this.quad.geometry.dispose()
+    const { gl } = this
+    for (const t of [this.target, ...this.small]) {
+      gl.deleteFramebuffer(t.fbo)
+      gl.deleteTexture(t.tex)
+    }
+    for (const p of [this.shrink, this.blur, this.develop]) p.dispose()
   }
 }

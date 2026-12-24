@@ -12,21 +12,26 @@
 // - 描くのは要るときだけ。動いている間は毎コマ、星の瞬きだけなら毎秒 8 回、「動きを減らす」
 //   設定で静止していれば描かない。新しい動きを足すときは、続く間 stale(星)か ink(文字と線)を
 //   立てる(ease を使えば立つ)。外からの変化は wake か touch で知らせる。
-// - three の既製の材質は使えない(シェーダを組み込んでいない。vite.config.ts の slimThree)。
+// - GPU 側の物(stars・glow・links)は、描画面を失うと消える。戻ったら rebuild で作り直す。
 // - 星座の節は「本物の星の位置」から飛んでくる。並べ替えは見やすさのためで、
 //   実際の位置は宇宙のあちこちにあることを、登場の動きで伝える。
 
-import * as THREE from 'three'
 import type { Article, Brief, Related, Stop } from '@/data/api'
 import type { Atlas, Vec3 } from '@/data/atlas'
 import { COARSE, fieldOf, galaxyOf, isPlaced, starPosition } from '@/data/atlas'
 import { stopsOf, useStore } from '@/state/store'
 import type { ArticleScene, Hover, RouteScene, State } from '@/state/store'
 import { choose, deselect, openGalaxy, stepBack, visitStop } from '@/state/voyage'
+import { Camera } from './camera'
+import type { Placed } from './camera'
+import { rgb } from './color'
 import { arrange } from './constellation'
+import { openGL } from './gl'
+import type { GL } from './gl'
 import { Glow } from './glow'
 import { LabelPainter } from './labels'
 import type { Label } from './labels'
+import { Links } from './links'
 import { Rig, eyeOf } from './rig'
 import type { View } from './rig'
 import { Stars } from './stars'
@@ -48,30 +53,6 @@ const DRIFT = 0.018
 /** 年や日付の記事は、どこでも上位に来て名札を占めるので出さない(指せば出る)。 */
 const DATE = /^(紀元前)?\d+(年|月|世紀)/
 
-const LINK_VERT = /* glsl */ `
-uniform mat4 viewMatrix;
-uniform mat4 projectionMatrix;
-in vec3 position;
-in vec3 color;
-out vec3 vColor;
-void main() {
-  vColor = color;
-  gl_Position = projectionMatrix * viewMatrix * vec4(position, 1.0);
-}`
-
-const LINK_FRAG = /* glsl */ `
-precision highp float;
-uniform float uAlpha;
-in vec3 vColor;
-out vec4 color;
-void main() { color = vec4(vColor, uAlpha); }`
-
-interface Placed {
-  x: number
-  y: number
-  depth: number
-}
-
 interface Constellation {
   article: Brief
   /** 関連記事とそのつながり(中身が届くまでは空)。 */
@@ -86,39 +67,25 @@ interface Constellation {
   landed: boolean
 }
 
-function openRenderer(): THREE.WebGLRenderer {
-  const sorry = 'この端末かブラウザでは 3D の表示(WebGL 2)を使えません。別のブラウザか、ハードウェア支援を有効にしてお試しください'
-  let r: THREE.WebGLRenderer
-  try {
-    r = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' })
-  } catch {
-    throw new Error(sorry)
-  }
-  if (!r.capabilities.isWebGL2) throw new Error(sorry)
-  return r
-}
-
 export class Engine {
   private readonly atlas: Atlas
   private readonly root: HTMLElement
-  private readonly renderer: THREE.WebGLRenderer
+  private readonly gl: GL
+  private readonly canvas1: HTMLCanvasElement
   private readonly canvas2: HTMLCanvasElement
   private readonly ctx: CanvasRenderingContext2D
-  private readonly scene = new THREE.Scene()
-  private readonly camera = new THREE.PerspectiveCamera(FOV, 1, 0.02, 20000)
-  private readonly stars: Stars
-  private readonly glow: Glow
+  private readonly camera = new Camera(FOV)
+  private stars: Stars
+  private glow: Glow
+  private links: Links
   private readonly rig = new Rig({ ...HOME, dist: 3400, pitch: 1.3, yaw: -2.0 })
   private readonly labels = new LabelPainter()
   private readonly titles = new Titles(() => this.touch())
   private readonly abort = new AbortController()
   private readonly calm = matchMedia('(prefers-reduced-motion: reduce)').matches
   private readonly fieldColor: string[]
-  private readonly vec = new THREE.Vector3()
-  private links: THREE.LineSegments | null = null
   private linkOf: Article | Stop | null = null
   private linkGain = 0
-  private linkCount = 1
   private sky: Constellation | null = null
   /** 視点が寄っている星と、そのとき分かっていた位置。 */
   private seat: { star: Brief; at: Vec3 } | null = null
@@ -170,30 +137,26 @@ export class Engine {
   constructor(root: HTMLElement, atlas: Atlas) {
     this.root = root
     this.atlas = atlas
-    this.renderer = openRenderer()
-    this.renderer.outputColorSpace = THREE.LinearSRGBColorSpace // 現像(glow.ts)で画面の色まで作る
-    this.renderer.autoClear = false
-    this.renderer.setClearColor(0x000000, 0)
-    THREE.ColorManagement.enabled = false
+    this.canvas1 = document.createElement('canvas')
+    this.gl = openGL(this.canvas1)
     this.canvas2 = document.createElement('canvas')
-    root.append(this.renderer.domElement, this.canvas2)
+    root.append(this.canvas1, this.canvas2)
     const ctx = this.canvas2.getContext('2d')
     if (!ctx) throw new Error('2D canvas を初期化できません')
     this.ctx = ctx
-    this.stars = new Stars(atlas)
+    this.stars = new Stars(this.gl, atlas)
+    this.glow = new Glow(this.gl)
+    this.links = new Links(this.gl)
     atlas.onPlaced?.(shown => {
       this.stars.setShown(shown)
       this.reseat()
       this.wake()
     })
     atlas.onRefined?.(gal => {
-      this.stars.refined(atlas.galaxies[gal].start, atlas.galaxies[gal].n)
+      this.stars.refined(gal)
       this.reseat()
       this.wake()
     })
-    this.glow = new Glow(this.renderer)
-    this.scene.add(this.stars.points)
-    this.camera.up.set(0, 0, 1)
     this.fieldColor = atlas.fields.map(f => f.color)
     this.bindInput()
     new ResizeObserver(() => this.resize()).observe(root)
@@ -211,11 +174,19 @@ export class Engine {
     window.clearTimeout(this.timer)
     this.unsub()
     this.abort.abort()
-    this.clearLinks()
     this.stars.dispose()
     this.glow.dispose()
-    this.renderer.dispose()
+    this.links.dispose()
     this.root.replaceChildren()
+  }
+
+  /** 描画面が戻った後に、GPU 側の物を作り直す。 */
+  private rebuild(): void {
+    this.stars = new Stars(this.gl, this.atlas, this.stars)
+    this.glow = new Glow(this.gl)
+    this.links = new Links(this.gl)
+    this.showLinks()
+    this.resize()
   }
 
   // ---- 状態 → 行き先 -------------------------------------------------------
@@ -398,60 +369,41 @@ export class Engine {
   // ---- 実リンク -------------------------------------------------------------
 
   private clearLinks(): void {
-    if (!this.links) return
-    this.scene.remove(this.links)
-    this.links.geometry.dispose()
-    ;(this.links.material as THREE.Material).dispose()
-    this.links = null
+    this.links.count = 0
     this.linkOf = null
   }
 
   private setLinks(a: Article | Stop): void {
-    this.clearLinks()
-    const n = a.links.length
-    if (!n) return
-    this.linkCount = n
-    const col = new Float32Array(n * 6)
-    const c = new THREE.Color()
-    a.links.forEach((id, i) => {
-      const g = galaxyOf(this.atlas.galaxies, id)
-      c.set(fieldOf(this.atlas, g).color)
-      col.set([c.r * 0.5, c.g * 0.5, c.b * 0.5, c.r, c.g, c.b], i * 6)
-    })
-    const geo = new THREE.BufferGeometry()
-    geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 6), 3))
-    geo.setAttribute('color', new THREE.BufferAttribute(col, 3))
-    this.links = new THREE.LineSegments(
-      geo,
-      new THREE.RawShaderMaterial({
-        glslVersion: THREE.GLSL3,
-        vertexShader: LINK_VERT,
-        fragmentShader: LINK_FRAG,
-        uniforms: { uAlpha: { value: 0 } },
-        transparent: true,
-        depthTest: false,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-      }),
-    )
-    this.links.frustumCulled = false
     this.linkGain = 0
     this.linkOf = a
-    this.placeLinks()
-    this.scene.add(this.links)
+    this.showLinks()
+  }
+
+  private showLinks(): void {
+    const { atlas, linkOf } = this
+    if (!linkOf) return
+    const tints = new Float32Array(linkOf.links.length * 6)
+    linkOf.links.forEach((id, i) => {
+      const [r, g, b] = rgb(fieldOf(atlas, galaxyOf(atlas.galaxies, id)).color)
+      tints.set([r * 0.5, g * 0.5, b * 0.5, r, g, b], i * 6)
+    })
+    this.links.set(this.linkEnds(linkOf), tints)
   }
 
   /** リンクの両端を、いま分かっている星の位置に合わせる。 */
   private placeLinks(): void {
-    const { atlas, links, linkOf } = this
-    if (!links || !linkOf) return
-    const pos = links.geometry.getAttribute('position') as THREE.BufferAttribute
-    const from = starPosition(atlas, linkOf.id, linkOf.galaxy)
-    linkOf.links.forEach((id, i) => {
-      pos.set(from, i * 6)
-      pos.set(starPosition(atlas, id), i * 6 + 3)
+    if (this.linkOf) this.links.move(this.linkEnds(this.linkOf))
+  }
+
+  /** リンクの両端の、いま分かっている星の位置。 */
+  private linkEnds(of: Article | Stop): Float32Array<ArrayBuffer> {
+    const ends = new Float32Array(of.links.length * 6)
+    const from = starPosition(this.atlas, of.id, of.galaxy)
+    of.links.forEach((id, i) => {
+      ends.set(from, i * 6)
+      ends.set(starPosition(this.atlas, id), i * 6 + 3)
     })
-    pos.needsUpdate = true
+    return ends
   }
 
   // ---- 細かい位置 -----------------------------------------------------------
@@ -481,8 +433,8 @@ export class Engine {
     this.h = Math.max(1, this.root.clientHeight)
     const cap = [1.5, 1.0, 0.75, 0.75][this.quality]
     this.dpr = Math.min(window.devicePixelRatio || 1, cap)
-    this.renderer.setPixelRatio(this.dpr)
-    this.renderer.setSize(this.w, this.h)
+    this.canvas1.width = Math.floor(this.w * this.dpr)
+    this.canvas1.height = Math.floor(this.h * this.dpr)
     this.glow.resize(Math.round(this.w * this.dpr), Math.round(this.h * this.dpr))
     const d2 = Math.min(window.devicePixelRatio || 1, 2)
     this.canvas2.width = Math.round(this.w * d2)
@@ -603,12 +555,8 @@ export class Engine {
     const want = 14 - 10.4 * ramp(Math.log(d), 4.6, 6.6)
     this.gain = this.ease(this.gain, want, 3, dt, 0.01)
     const proj = (this.h * this.dpr) / (2 * Math.tan((FOV * Math.PI) / 360))
-    if (this.stars.update(this.calm ? 0 : this.time, dt, proj, this.dpr, 1)) this.stale = true
-    if (this.links) {
-      this.linkGain = this.ease(this.linkGain, 1, 1.2, dt, 0.02)
-      ;(this.links.material as THREE.RawShaderMaterial).uniforms.uAlpha.value =
-        (this.linkGain * Math.min(0.2, 1.3 / Math.sqrt(this.linkCount))) / this.gain
-    }
+    if (this.stars.update(dt)) this.stale = true
+    if (this.links.count) this.linkGain = this.ease(this.linkGain, 1, 1.2, dt, 0.02)
     if (this.time > this.boxDue) {
       this.boxDue = this.time + 0.4
       const boxes = this.occupied()
@@ -619,9 +567,9 @@ export class Engine {
     this.steady = moved || due
     if (this.steady) {
       this.starsDue = this.calm ? Infinity : now + this.pause() - 8 // 画面の更新の刻みに遅れない分だけ早める
-      this.renderer.setRenderTarget(this.glow.target)
-      this.renderer.clear()
-      this.renderer.render(this.scene, this.camera)
+      this.glow.begin()
+      this.stars.draw(this.camera, this.calm ? 0 : this.time, proj, this.dpr)
+      this.links.draw(this.camera, (this.linkGain * Math.min(0.2, 1.3 / Math.sqrt(this.links.count))) / this.gain)
       this.glow.present(this.gain)
     }
     if (this.steady || ink || this.ink || this.flowing()) this.drawOverlay(s, dt)
@@ -640,13 +588,8 @@ export class Engine {
 
   private placeCamera(): void {
     const v = this.rig.view
-    const e = eyeOf(v)
-    this.camera.position.set(...e)
-    this.camera.lookAt(...v.target)
-    this.camera.aspect = this.w / this.h
-    this.camera.near = Math.max(0.01, v.dist * 0.002)
-    this.camera.setViewOffset(this.w, this.h, this.shift, this.rise * this.h, this.w, this.h)
-    this.camera.updateMatrixWorld()
+    const near = Math.max(0.01, v.dist * 0.002)
+    this.camera.place(eyeOf(v), v.target, this.w, this.h, this.shift, this.rise * this.h, near, 20000)
   }
 
   /** 航路の自動再生: 立ち寄り先でひと息おいて次へ進む。 */
@@ -672,10 +615,7 @@ export class Engine {
   }
 
   private project(p: Vec3): Placed {
-    this.vec.set(...p).applyMatrix4(this.camera.matrixWorldInverse)
-    const depth = -this.vec.z
-    this.vec.applyMatrix4(this.camera.projectionMatrix)
-    return { x: ((this.vec.x + 1) * this.w) / 2, y: ((1 - this.vec.y) * this.h) / 2, depth }
+    return this.camera.project(p[0], p[1], p[2])
   }
 
   private pxPer(depth: number): number {
@@ -1134,7 +1074,8 @@ export class Engine {
     }, opt)
     // 裏に回っている間に、ブラウザが描いた内容を捨てることがある。
     document.addEventListener('visibilitychange', () => this.wake(), opt)
-    this.renderer.domElement.addEventListener('webglcontextrestored', () => this.wake(), opt)
+    this.canvas1.addEventListener('webglcontextlost', e => e.preventDefault(), opt) // 戻してもらう
+    this.canvas1.addEventListener('webglcontextrestored', () => this.rebuild(), opt)
   }
 }
 
