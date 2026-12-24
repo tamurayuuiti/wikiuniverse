@@ -13,7 +13,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from .dumpio import read_json, stream_decompressed, write_json
+from .dumpio import map_chunks, read_json, stream_decompressed, write_json
 from hashlib import blake2b
 
 # ---------------------------------------------------------------- hashing ---
@@ -40,37 +40,20 @@ def h64(title: bytes) -> int:
     return v if v != 0 else 1  # 0 is the 'missing' sentinel
 
 
-# --------------------------------------------------------------- growlist ---
-
-class GrowArr:
-    """幾何成長の追記専用 int 配列(Python リストのメモリオーバーヘッドを回避)。"""
-
-    def __init__(self, dtype=np.int64, cap=1 << 16):
-        self.dtype = np.dtype(dtype)
-        self.buf = np.empty(cap, dtype=self.dtype)
-        self.n = 0
-
-    def extend(self, arr):
-        k = len(arr)
-        if self.n + k > len(self.buf):
-            newcap = max(len(self.buf) * 2, self.n + k)
-            nb = np.empty(newcap, dtype=self.dtype)
-            nb[: self.n] = self.buf[: self.n]
-            self.buf = nb
-        self.buf[self.n : self.n + k] = arr
-        self.n += k
-
-    def append(self, v):
-        self.extend(np.array([v], dtype=self.dtype))
-
-    def result(self):
-        return self.buf[: self.n].copy()
-
-
 # ------------------------------------------------------- page.sql.gz parse --
 
 # (page_id, page_namespace, page_title, page_is_redirect, ...)
 PAGE_RE = re.compile(rb"\((\d+),(-?\d+),'((?:[^'\\]|\\.)*)',(\d+)")
+
+
+def _page_rows(chunk: bytes):
+    """(行数, ns0 の page_id, ハッシュ, 記事か, 記事のタイトル)。"""
+    rows = PAGE_RE.findall(chunk)
+    ns0 = [(int(i), unescape(t), r == b"0") for i, ns, t, r in rows if int(ns) == 0]
+    return (len(rows), np.array([i for i, _, _ in ns0], np.int64),
+            np.array([h64(t) for _, t, _ in ns0], np.uint64),
+            np.array([a for _, _, a in ns0], bool),
+            pa.array([t.decode("utf-8", "replace") for _, t, a in ns0 if a], pa.string()))
 
 
 def build_page_artifacts(page_gz: str, parsed_dir: str, meta_path: str, chunk_bytes=1 << 24):
@@ -81,75 +64,32 @@ def build_page_artifacts(page_gz: str, parsed_dir: str, meta_path: str, chunk_by
     """
     os.makedirs(parsed_dir, exist_ok=True)
     t0 = time.time()
-    all_ids = GrowArr(np.int64)
-    all_hashes = GrowArr(np.uint64)
-    art_ids = GrowArr(np.int64)
-    art_hashes = GrowArr(np.uint64)
-
-    pq_path = os.path.join(parsed_dir, "articles.parquet")
-    writer = None
-    pq_ids, pq_titles = [], []
-    counts = {"rows": 0, "ns0": 0, "ns0_redirect": 0, "ns0_article": 0}
-
-    def flush_pq():
-        nonlocal writer, pq_ids, pq_titles
-        if not pq_ids:
-            return
-        tbl = pa.table({
-            "page_id": pa.array(np.array(pq_ids, dtype=np.int64), type=pa.int64()),
-            "title": pa.array(pq_titles, type=pa.string()),
-        })
-        if writer is None:
-            writer = pq.ParquetWriter(pq_path, tbl.schema, compression="zstd")
-        writer.write_table(tbl)
-        pq_ids, pq_titles = [], []
-
-    for off, chunk in stream_decompressed(page_gz, chunk_bytes):
-        c_all_ids, c_all_h, c_art_ids, c_art_h = [], [], [], []
-        for m in PAGE_RE.finditer(chunk):
-            counts["rows"] += 1
-            ns = int(m.group(2))
-            if ns != 0:
-                continue
-            counts["ns0"] += 1
-            pid = int(m.group(1))
-            title = unescape(m.group(3))
-            hv = h64(title)
-            c_all_ids.append(pid)
-            c_all_h.append(hv)
-            is_redir = m.group(4) != b"0"
-            if is_redir:
-                counts["ns0_redirect"] += 1
-            else:
-                counts["ns0_article"] += 1
-                c_art_ids.append(pid)
-                c_art_h.append(hv)
-                pq_ids.append(pid)
-                pq_titles.append(title.decode("utf-8", "replace"))
-        if c_all_ids:
-            all_ids.extend(np.fromiter(c_all_ids, dtype=np.int64, count=len(c_all_ids)))
-            all_hashes.extend(np.fromiter(c_all_h, dtype=np.uint64, count=len(c_all_h)))
-            art_ids.extend(np.fromiter(c_art_ids, dtype=np.int64, count=len(c_art_ids)))
-            art_hashes.extend(np.fromiter(c_art_h, dtype=np.uint64, count=len(c_art_h)))
-        flush_pq()
-        print(f"  page: {counts['rows']:,} rows, ns0={counts['ns0']:,} "
-              f"articles={counts['ns0_article']:,} ({time.time()-t0:.0f}s)", flush=True)
-    if writer is not None:
-        writer.close()
-
-    # sort all-ns0 table by hash for searchsorted joins
-    ah = all_hashes.result()
-    ai = all_ids.result()
-    order = np.argsort(ah, kind="stable")
-    ah, ai = ah[order], ai[order]
-    np.savez(os.path.join(parsed_dir, "ns0_all_hashes.npz"), hashes=ah, page_ids=ai)
+    schema = pa.schema([("page_id", pa.int64()), ("title", pa.string())])
+    ids, hashes, arts, n_rows = [], [], [], 0
+    chunks = (c for _, c in stream_decompressed(page_gz, chunk_bytes))
+    with pq.ParquetWriter(os.path.join(parsed_dir, "articles.parquet"), schema,
+                          compression="zstd") as writer:
+        for n, pid, hv, art, titles in map_chunks(_page_rows, chunks):
+            n_rows += n
+            ids.append(pid)
+            hashes.append(hv)
+            arts.append(art)
+            if len(titles):
+                writer.write_table(pa.table({"page_id": pid[art], "title": titles},
+                                            schema=schema))
+    ai, ah, art = np.concatenate(ids), np.concatenate(hashes), np.concatenate(arts)
+    counts = {"rows": n_rows, "ns0": len(ai), "ns0_redirect": int((~art).sum()),
+              "ns0_article": int(art.sum())}
 
     # articles sorted by page_id (dump is PK order, but sort to be safe) + parallel hash array
-    aids = art_ids.result()
-    ahas = art_hashes.result()
+    aids, ahas = ai[art], ah[art]
     o2 = np.argsort(aids, kind="stable")
     np.save(os.path.join(parsed_dir, "article_ids.npy"), aids[o2])
     np.save(os.path.join(parsed_dir, "article_hashes_sorted_by_id.npy"), ahas[o2])
+
+    # sort all-ns0 table by hash for searchsorted joins
+    order = np.argsort(ah, kind="stable")
+    np.savez(os.path.join(parsed_dir, "ns0_all_hashes.npz"), hashes=ah[order], page_ids=ai[order])
 
     meta = read_json(meta_path, {}) or {}
     meta["page"] = {**counts, "secs": round(time.time() - t0, 1),
@@ -164,35 +104,28 @@ def build_page_artifacts(page_gz: str, parsed_dir: str, meta_path: str, chunk_by
 LT_RE = re.compile(rb"\((\d+),(-?\d+),'((?:[^'\\]|\\.)*)'")
 
 
+def _linktarget_rows(chunk: bytes):
+    """(行数, ns0 の lt_id, ハッシュ)。"""
+    rows = LT_RE.findall(chunk)
+    ns0 = [(int(i), h64(unescape(t))) for i, ns, t in rows if int(ns) == 0]
+    return (len(rows), np.array([i for i, _ in ns0], np.int64),
+            np.array([h for _, h in ns0], np.uint64))
+
+
 def build_linktarget_artifacts(lt_gz: str, parsed_dir: str, meta_path: str, chunk_bytes=1 << 24):
     """linktarget.sql.gz の解析 -> lt_hash_ns0.npy: lt_id で索引される dense int64 配列。
     ns0 ターゲットは blake2b64(lt_title)、欠落/非 ns0 は 0 を保持する。"""
     t0 = time.time()
-    ids = GrowArr(np.int64)
-    hashes = GrowArr(np.uint64)
-    counts = {"rows": 0, "ns0": 0}
-    max_id = 0
-    for off, chunk in stream_decompressed(lt_gz, chunk_bytes):
-        c_ids, c_h = [], []
-        for m in LT_RE.finditer(chunk):
-            counts["rows"] += 1
-            if int(m.group(2)) != 0:
-                continue
-            counts["ns0"] += 1
-            lt_id = int(m.group(1))
-            c_ids.append(lt_id)
-            c_h.append(h64(unescape(m.group(3))))
-            if lt_id > max_id:
-                max_id = lt_id
-        if c_ids:
-            ids.extend(np.fromiter(c_ids, dtype=np.int64, count=len(c_ids)))
-            hashes.extend(np.fromiter(c_h, dtype=np.uint64, count=len(c_h)))
-            print(f"  linktarget: {counts['rows']:,} rows ns0={counts['ns0']:,} ({time.time()-t0:.0f}s)", flush=True)
+    chunks = (c for _, c in stream_decompressed(lt_gz, chunk_bytes))
+    n_rows, ids, hashes = zip(*map_chunks(_linktarget_rows, chunks))
+    ids, hashes = np.concatenate(ids), np.concatenate(hashes)
+    counts = {"rows": sum(n_rows), "ns0": len(ids)}
+    max_id = int(ids.max(initial=0))
     dense = np.zeros(max_id + 2, dtype=np.uint64)
-    dense[ids.result()] = hashes.result()
+    dense[ids] = hashes
     np.save(os.path.join(parsed_dir, "lt_hash_ns0.npy"), dense)
     meta = read_json(meta_path, {}) or {}
-    meta["linktarget"] = {**counts, "max_lt_id": int(max_id), "secs": round(time.time() - t0, 1)}
+    meta["linktarget"] = {**counts, "max_lt_id": max_id, "secs": round(time.time() - t0, 1)}
     write_json(meta_path, meta)
     print(f"[linktarget] {counts} max_lt_id={max_id:,} in {time.time()-t0:.0f}s")
     return counts
@@ -201,6 +134,14 @@ def build_linktarget_artifacts(lt_gz: str, parsed_dir: str, meta_path: str, chun
 # ---------------------------------------------------- redirect.sql.gz parse --
 
 RD_RE = re.compile(rb"\((\d+),(-?\d+),'((?:[^'\\]|\\.)*)','((?:[^'\\]|\\.)*)'")
+
+
+def _redirect_rows(chunk: bytes):
+    """(行数, ns0 のリダイレクト元, 先のハッシュ)。別サイトへのリダイレクト(rd_interwiki)は除く。"""
+    rows = RD_RE.findall(chunk)
+    ns0 = [(int(i), h64(unescape(t))) for i, ns, t, iw in rows if int(ns) == 0 and iw == b""]
+    return (len(rows), np.array([i for i, _ in ns0], np.int64),
+            np.array([h for _, h in ns0], np.uint64))
 
 
 def build_redirect_artifacts(rd_gz: str, parsed_dir: str, meta_path: str, chunk_bytes=1 << 24):
@@ -214,32 +155,14 @@ def build_redirect_artifacts(rd_gz: str, parsed_dir: str, meta_path: str, chunk_
     article_ids = np.load(os.path.join(parsed_dir, "article_ids.npy"))
 
     t0 = time.time()
-    froms = GrowArr(np.int64)
-    tos = GrowArr(np.int64)
-    counts = {"rows": 0, "ns0_local": 0, "target_found": 0, "dangling": 0}
-    for off, chunk in stream_decompressed(rd_gz, chunk_bytes):
-        f_list, t_list = [], []
-        for m in RD_RE.finditer(chunk):
-            counts["rows"] += 1
-            if int(m.group(2)) != 0:
-                continue
-            if m.group(4) not in (b"",):  # rd_interwiki non-empty -> external redirect
-                continue
-            counts["ns0_local"] += 1
-            hv = np.uint64(h64(unescape(m.group(3))))
-            pos = np.searchsorted(all_h, hv)
-            if pos < len(all_h) and all_h[pos] == hv:
-                t_list.append(int(all_pid[pos]))
-                counts["target_found"] += 1
-            else:
-                t_list.append(0)
-                counts["dangling"] += 1
-            f_list.append(int(m.group(1)))
-        if f_list:
-            froms.extend(np.array(f_list, dtype=np.int64))
-            tos.extend(np.array(t_list, dtype=np.int64))
-    rf = froms.result()
-    rt = tos.result()
+    chunks = (c for _, c in stream_decompressed(rd_gz, chunk_bytes))
+    n_rows, froms, hashes = zip(*map_chunks(_redirect_rows, chunks))
+    rf, hv = np.concatenate(froms), np.concatenate(hashes)
+    pos = np.minimum(np.searchsorted(all_h, hv), len(all_h) - 1)
+    found = all_h[pos] == hv
+    rt = np.where(found, all_pid[pos], 0)
+    counts = {"rows": sum(n_rows), "ns0_local": len(rf), "target_found": int(found.sum()),
+              "dangling": int((~found).sum())}
     o = np.argsort(rf, kind="stable")
     rf, rt = rf[o], rt[o]
 

@@ -549,9 +549,8 @@ def main():
 
     # ---- sector anchors: dominant neighbour, top-2 blend, confidence
     import wu.layout.layout_local as ll
-    prep_t = {"cu": _np.array([0, 0, 1, 1], _np.int32),
-              "cg": _np.array([1, 2, 1, 2], _np.int32),
-              "cw": _np.array([3, 1, 2, 2], _np.int32),
+    prep_t = {"near_g": _np.array([[1, 2], [1, 2]], _np.int32),
+              "near_w": _np.array([[3, 1], [2, 2]], _np.int32),
               "ext": _np.array([4, 4], _np.int32)}
     cen_t = _np.array([[0.0, 0, 0], [10.0, 0, 0], [0.0, 10.0, 0]])
     dv, cf = ll.build_anchor_dirs(prep_t, _np.array([0, 0, 0]), cen_t, 2,
@@ -563,8 +562,8 @@ def main():
     assert _np.allclose(dv[1], exp1, atol=1e-12), dv[1]   # 2 >= 0.5*2: blend
     assert abs(cf[1] - 1.0) < 1e-12, cf[1]
     dv0, cf0 = ll.build_anchor_dirs(
-        {"cu": _np.zeros(0, _np.int32), "cg": _np.zeros(0, _np.int32),
-         "cw": _np.zeros(0, _np.int32), "ext": _np.zeros(2, _np.int32)},
+        {"near_g": _np.full((2, 2), -1, _np.int32),
+         "near_w": _np.zeros((2, 2), _np.int32), "ext": _np.zeros(2, _np.int32)},
         _np.array([0, 0]), cen_t, 2)
     assert not dv0.any() and not cf0.any()
 
@@ -623,15 +622,14 @@ def main():
     d = _np.linalg.norm(P - C3[gid], axis=1)
     assert (d <= _np.maximum(R3[gid] * 1.25, 1e-6)).all(), "article outside galaxy ball"
 
-    # ---- shared prep artifacts: existence + brute-force equality of the grouped
-    #      cross pairs and ext_deg (the foundation must not lose/duplicate edges)
+    # ---- shared prep artifacts: existence + brute-force equality of the top-2
+    #      neighbour galaxies and ext_deg (the foundation must not lose/duplicate edges)
     prep_dir = os.path.join(BASE, "graph", "local_prep", "res1_s")
-    for f in ("internal_offs.npy", "internal_buf.npy", "cross_u.npy",
-              "cross_g.npy", "cross_w.npy", "ext_deg.npy", "prep_meta.json"):
+    for f in ("internal_offs.npy", "internal_buf.npy", "near_g.npy",
+              "near_w.npy", "ext_deg.npy", "prep_meta.json"):
         assert os.path.exists(os.path.join(prep_dir, f)), f
-    cu = _np.load(os.path.join(prep_dir, "cross_u.npy"))
-    cg = _np.load(os.path.join(prep_dir, "cross_g.npy"))
-    cw = _np.load(os.path.join(prep_dir, "cross_w.npy"))
+    near_g = _np.load(os.path.join(prep_dir, "near_g.npy"))
+    near_w = _np.load(os.path.join(prep_dir, "near_w.npy"))
     ext = _np.load(os.path.join(prep_dir, "ext_deg.npy"))
     memb_s = _np.load(os.path.join(BASE, "community", "full", "membership_res1_s.npy"))
     Eu = _np.fromfile(os.path.join(BASE, "graph", "edges_undirected_unique.bin"),
@@ -642,8 +640,10 @@ def main():
         if gu != gv:
             brute[(u, gv)] = brute.get((u, gv), 0) + 1
             brute[(v, gu)] = brute.get((v, gu), 0) + 1
-    got = {(int(a), int(b)): int(w) for a, b, w in zip(cu, cg, cw)}
-    assert got == brute, f"cross pair grouping mismatch: {len(got)} vs {len(brute)}"
+    for u in range(len(memb_s)):
+        top = sorted((-w, g) for (x, g), w in brute.items() if x == u)[:2]
+        top += [(0, -1)] * (2 - len(top))
+        assert [(-int(w), int(g)) for w, g in zip(near_w[u], near_g[u])] == top, (u, top)
     ext_brute = _np.zeros(len(memb_s), _np.int64)
     for (u, gv), w in brute.items():
         ext_brute[u] += w
@@ -657,7 +657,7 @@ def main():
     assert _np.array_equal(intd, int_brute), "int_deg mismatch"
     pmeta_s = json.load(open(os.path.join(prep_dir, "prep_meta.json"),
                              encoding="utf-8"))
-    assert pmeta_s["schema"] == 2, pmeta_s
+    assert pmeta_s["schema"] == ll.PREP_SCHEMA, pmeta_s
     # internal buckets: per-galaxy edge SET equals brute internal edges
     offs = _np.load(os.path.join(prep_dir, "internal_offs.npy"))
     buf = _np.load(os.path.join(prep_dir, "internal_buf.npy"))
@@ -665,18 +665,14 @@ def main():
         le = buf[offs[g]:offs[g + 1]]
         members_g = _np.flatnonzero(memb_s == g)
         pos_of = {int(m): i for i, m in enumerate(members_g)}
-        got_e = sorted(tuple(sorted((pos_of[int(x)], pos_of[int(y)])))
-                       for x, y in le.tolist())
+        got_e = sorted(tuple(sorted(e)) for e in le.tolist())
         exp_e = sorted(tuple(sorted((pos_of[u], pos_of[v])))
                        for u, v in Eu.tolist()
                        if memb_s[u] == g and memb_s[v] == g)
         assert got_e == exp_e, f"internal bucket mismatch g={g}"
 
-    # ---- anchor equivalence: grouped+bincount == per-edge add.at
-    import wu.layout.layout_local as ll
-    pp = ll._prep_paths(Dirs(BASE), "res1_s")
-    prep = ll.load_prep(pp)
-    anc_new = ll.build_anchors(prep, memb_s, C3.astype(_np.float64), len(memb_s))
+    # ---- anchor equivalence: chunked bincount == per-edge sum
+    anc_new = ll.build_anchors(Eu, memb_s, C3.astype(_np.float64))
     anc_old = _np.zeros((len(memb_s), 3))
     for u, v in Eu.tolist():
         gu, gv = int(memb_s[u]), int(memb_s[v])

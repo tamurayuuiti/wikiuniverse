@@ -18,16 +18,34 @@ from __future__ import annotations
 import os
 import re
 import time
+from collections import Counter
 
 import numpy as np
 
-from .dumpio import read_json, stream_decompressed, write_json
-from .sqlparse import GrowArr, h64, unescape
+from .dumpio import map_chunks, read_json, stream_decompressed, write_json
+from .sqlparse import unescape
+from .stats import compact_lookup
 
 LT_RE = re.compile(rb"\((\d+),(-?\d+),'((?:[^'\\]|\\.)*)'")
 # (cl_from, 'sortkey', 'ts', 'prefix', 'type', collation, target)
 CL_RE = re.compile(
     rb"\((\d+),'(?:[^'\\]|\\.)*','\d{4}-[^']*','(?:[^'\\]|\\.)*','(page|subcat|file)',(\d+),(\d+)\)")
+
+
+def _category_targets(chunk: bytes):
+    """linktarget の (行数, カテゴリの lt_id, タイトル)。"""
+    rows = LT_RE.findall(chunk)
+    ns14 = [(int(i), unescape(t).decode("utf-8", "replace"))
+            for i, ns, t in rows if int(ns) == 14]
+    return len(rows), np.array([i for i, _ in ns14], np.int64), [t for _, t in ns14]
+
+
+def _category_links(chunk: bytes):
+    """categorylinks の (種類ごとの行数, ページの行の cl_from, cl_target_id)。"""
+    rows = CL_RE.findall(chunk)
+    kinds = Counter(r[1] for r in rows)
+    page = [(int(r[0]), int(r[3])) for r in rows if r[1] == b"page"]
+    return kinds, np.array(page, np.int64).reshape(-1, 2)
 
 
 def build_category_artifacts(catlinks_gz: str, linktarget_gz: str, parsed_dir: str,
@@ -39,30 +57,14 @@ def build_category_artifacts(catlinks_gz: str, linktarget_gz: str, parsed_dir: s
     t0 = time.time()
     os.makedirs(graph_dir, exist_ok=True)
     article_ids = np.load(os.path.join(parsed_dir, "article_ids.npy"))
-    n_art = len(article_ids)
 
     # ---- pass A: linktarget ns14 -> categories table + dense lt_id->cat_id
-    cat_lt = GrowArr(np.int64)
-    cat_titles = []
-    counts = {"lt_rows": 0, "lt_ns14": 0}
-    max_lt = 0
-    for off, chunk in stream_decompressed(linktarget_gz, chunk_bytes):
-        ids_chunk, titles_chunk = [], []
-        for m in LT_RE.finditer(chunk):
-            counts["lt_rows"] += 1
-            if int(m.group(2)) != 14:
-                continue
-            counts["lt_ns14"] += 1
-            lt_id = int(m.group(1))
-            ids_chunk.append(lt_id)
-            titles_chunk.append(unescape(m.group(3)).decode("utf-8", "replace"))
-            if lt_id > max_lt:
-                max_lt = lt_id
-        if ids_chunk:
-            cat_lt.extend(np.fromiter(ids_chunk, dtype=np.int64, count=len(ids_chunk)))
-            cat_titles.extend(titles_chunk)
-    lt_ids = cat_lt.result()
+    chunks = (c for _, c in stream_decompressed(linktarget_gz, chunk_bytes))
+    _, lt_ids, cat_titles = zip(*map_chunks(_category_targets, chunks))
+    lt_ids = np.concatenate(lt_ids)
+    cat_titles = [t for part in cat_titles for t in part]
     K = len(lt_ids)
+    max_lt = int(lt_ids.max(initial=0))
     dense = np.full(max_lt + 2, -1, dtype=np.int32)
     dense[lt_ids] = np.arange(K, dtype=np.int32)
     tbl = pa.table({
@@ -78,53 +80,20 @@ def build_category_artifacts(catlinks_gz: str, linktarget_gz: str, parsed_dir: s
     out_bin = os.path.join(graph_dir, "article_categories.bin")
     counters = {"rows": 0, "type_page": 0, "type_subcat": 0, "type_file": 0,
                 "cl_from_not_article": 0, "target_not_category": 0, "pairs_kept": 0}
-    CAP = 1 << 22
-    buf_a = np.empty(CAP, np.int32)
-    buf_c = np.empty(CAP, np.int32)
-    buf_n = 0
-    fout = open(out_bin, "wb")
-
-    def flush():
-        nonlocal buf_n
-        if buf_n:
-            out = np.empty(buf_n * 2, np.int32)
-            out[0::2] = buf_a[:buf_n]
-            out[1::2] = buf_c[:buf_n]
-            out.tofile(fout)
-            buf_n = 0
-
-    for off, chunk in stream_decompressed(catlinks_gz, chunk_bytes):
-        a_list, c_list = [], []
-        for m in CL_RE.finditer(chunk):
-            counters["rows"] += 1
-            typ = m.group(2)
-            if typ != b"page":
-                counters["type_subcat" if typ == b"subcat" else "type_file"] += 1
-                continue
-            counters["type_page"] += 1
-            tgt = int(m.group(4))
-            if tgt >= len(dense) or dense[tgt] < 0:
-                counters["target_not_category"] += 1
-                continue
-            pid = int(m.group(1))
-            pos = np.searchsorted(article_ids, pid)
-            if pos >= n_art or article_ids[min(pos, n_art - 1)] != pid:
-                counters["cl_from_not_article"] += 1
-                continue
-            a_list.append(int(pos))
-            c_list.append(int(dense[tgt]))
-        if a_list:
-            k = len(a_list)
-            if buf_n + k > CAP:
-                flush()
-            buf_a[buf_n : buf_n + k] = np.fromiter(a_list, np.int32, k)
-            buf_c[buf_n : buf_n + k] = np.fromiter(c_list, np.int32, k)
-            buf_n += k
-            counters["pairs_kept"] += k
-        print(f"  catlinks: {counters['rows']:,} rows, kept={counters['pairs_kept']:,} "
-              f"({time.time()-t0:.0f}s)", flush=True)
-    flush()
-    fout.close()
+    idx_of = compact_lookup(article_ids)
+    chunks = (c for _, c in stream_decompressed(catlinks_gz, chunk_bytes))
+    with open(out_bin, "wb") as fout:
+        for kinds, page in map_chunks(_category_links, chunks):
+            counters["rows"] += kinds.total()
+            for k in ("page", "subcat", "file"):
+                counters[f"type_{k}"] += kinds[k.encode()]
+            cat = dense.take(page[:, 1], mode="clip")     # 末尾は -1(範囲外の番号もここへ来る)
+            art = idx_of.take(page[:, 0], mode="clip")
+            counters["target_not_category"] += int((cat < 0).sum())
+            counters["cl_from_not_article"] += int(((cat >= 0) & (art < 0)).sum())
+            pairs = np.stack([art, cat], axis=1)[(cat >= 0) & (art >= 0)]
+            pairs.tofile(fout)
+            counters["pairs_kept"] += len(pairs)
 
     meta = read_json(meta_path, {}) or {} if meta_path else {}
     meta["categorylinks"] = {**counters, "n_categories": K,

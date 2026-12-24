@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -10,7 +11,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 
 DEFAULT_UA = "WikiGraphResearch/0.1 (https://example.org; research@example.org) python-urllib"
 DUMP_HOST = "https://dumps.wikimedia.org/jawiki/"
@@ -212,6 +214,39 @@ def stream_decompressed(path: str, chunk_bytes: int = 1 << 26, skip_to: int = 0)
             off += len(out)
             carry = b""
             yield off, out
+
+
+def read_ahead(items):
+    """次の 1 件を別スレッドで先に作っておく(解凍やファイルの読み込みを、解析と並べて進める)。"""
+    it, end = iter(items), object()
+    with ThreadPoolExecutor(1) as pool:
+        ahead = pool.submit(next, it, end)
+        while (x := ahead.result()) is not end:
+            ahead = pool.submit(next, it, end)
+            yield x
+
+
+def map_chunks(fn, chunks, jobs: int = 0):
+    """fn(chunk) を別プロセスで計算し、元の順に返す。
+
+    先に読むのは並列数 + 2 件まで(ダンプの中身を全部メモリに載せない)。
+    1 件しか無ければ、プロセスを作らずにその場で計算する。
+    """
+    jobs = jobs or max(1, min(8, (os.cpu_count() or 2) - 1))
+    it = iter(chunks)
+    head = list(itertools.islice(it, 2))
+    if len(head) < 2 or jobs == 1:
+        yield from map(fn, itertools.chain(head, it))
+        return
+    with ProcessPoolExecutor(jobs) as pool:
+        waiting = deque()
+        for chunk in itertools.chain(head, it):
+            waiting.append(pool.submit(fn, chunk))
+            del chunk
+            if len(waiting) >= jobs + 2:
+                yield waiting.popleft().result()
+        while waiting:
+            yield waiting.popleft().result()
 
 
 def sha256_of(path: str, limit: int | None = None) -> str:

@@ -16,7 +16,7 @@
 (Windows 安全; 銀河毎のシャードは完全独立 = バッチモデル)。
 
 run 非依存の共有事前計算:
-  1. 共有 prep 成果物(グループ済みクロスペア + 内部バケット)はジョブ spawn 前に
+  1. 共有 prep 成果物(銀河内エッジ + 記事ごとの隣接銀河)はジョブ spawn 前に
      ここで1回だけ構築する(ジョブはメモリマップするだけ)。run に依存する
      アンカーも同じく1回だけ作って共有する、
   2. 銀河のジョブ割当は、実測 FR コストモデル cost ~ n_articles^1.93 に対する
@@ -236,6 +236,9 @@ def main(a):
                   f"p95={agg['p95']} max={agg['max']} (n={agg['n']})")
         if fails:
             sys.exit("some jobs failed; rerun to resume")
+        for fn in os.listdir(par_dir):      # 全ジョブ共有のアンカーは、起動のたびに作る
+            if fn.startswith("anchor_"):
+                os.remove(os.path.join(par_dir, fn))
 
     # ---- 4. scan-free merge (also writes layout_local_meta.json + telemetry)
     subprocess.run(script + ["--base", a.base,

@@ -52,6 +52,19 @@ def _gather(ptr, idx, nodes):
     return np.asarray(idx[at], np.int64), own
 
 
+def _cheapest(v, own, c, best):
+    """行き先 v ごとに、費用 c が最小の候補を 1 つ残す(v の小さい順。同額なら先のもの)。
+
+    best は全記事ぶんの作業領域。無限大で渡し、無限大に戻して返す。候補全体は並べ替えない。
+    """
+    np.minimum.at(best, v, c)
+    m = c == best[v]
+    v, own, c = v[m], own[m], c[m]
+    best[v] = np.inf
+    v, at = np.unique(v, return_index=True)
+    return v, own[at], c[at]
+
+
 class Atlas:
     def __init__(self, root):
         d = Path(root) / "index"
@@ -75,6 +88,8 @@ class Atlas:
         self.n = len(self.galaxy)
         self.indeg = np.diff(self.in_ptr)
         self.outdeg = np.diff(self.out_ptr)
+        self.fame = np.log2(4.0 + self.indeg)      # 航路の費用: 有名な記事ほど高い
+        self.heft = np.sqrt(self.outdeg + 2.0 * np.sqrt(self.indeg) + 25.0)
         self.g_start = np.searchsorted(
             self.galaxy, np.arange(int(self.galaxy.max()) + 2))
 
@@ -178,7 +193,7 @@ class Atlas:
         score[out] += 0.6
         score[inn] += 0.4
         mutual = np.intersect1d(out, inn)
-        score /= np.sqrt(self.outdeg + 2.0 * np.sqrt(self.indeg) + 25.0)
+        score /= self.heft
         score[mutual] *= 2.0
         score[self.cross] = 0
         score[i] = 0
@@ -219,7 +234,7 @@ class Atlas:
                 "related": rel, "web": web, "links": show.tolist()}
 
     # ---- 航路
-    def _grow(self, ptr, idx, front, cost, dist, level, ok, back):
+    def _grow(self, ptr, idx, front, cost, dist, level, ok, back, best):
         """1 段広げる。各新ノードへ、最も安い親を選んで記録する。"""
         v, own = _gather(ptr, idx, front)
         u = front[own]
@@ -227,12 +242,7 @@ class Atlas:
         v, u = v[m], u[m]
         if len(v) == 0:
             return v
-        c = cost[u] + np.log2(4.0 + self.indeg[v])
-        o = np.lexsort((u, c, v))
-        v, u, c = v[o], u[o], c[o]
-        first = np.ones(len(v), bool)
-        first[1:] = v[1:] != v[:-1]
-        v, u, c = v[first], u[first], c[first]
+        v, u, c = _cheapest(v, u, cost[u] + self.fame[v], best)
         dist[v], cost[v], back[v] = level, c, u
         return v
 
@@ -289,10 +299,12 @@ class Atlas:
         """記事 u → v の「話題の飛び」の大きさ。"""
         gu, gv = self.galaxy[u], self.galaxy[v]
         jump = np.where(gu == gv, 0.0, np.where(self.macro[gu] == self.macro[gv], 1.5, 4.0))
-        return 2.0 + jump + 0.35 * np.log2(4.0 + self.indeg[v])
+        return 2.0 + jump + 0.35 * self.fame[v]
 
     def _near(self, a, b, ok) -> list[int] | None:
         """話題の飛びの合計が小さい道。両端から、安い順に BEAM 件ずつ広げる。"""
+        best = np.full(self.n, np.inf)
+
         def spread(ptr, idx, start, forward):
             levels = [(np.array([start]), np.zeros(1), np.array([-1]))]
             for _ in range(NEAR_DEPTH):
@@ -304,11 +316,7 @@ class Atlas:
                     break
                 c = cost[own] + (self._step(node[own], v) if forward
                                  else self._step(v, node[own]))
-                o = np.lexsort((own, c, v))
-                v, own, c = v[o], own[o], c[o]
-                first = np.ones(len(v), bool)
-                first[1:] = v[1:] != v[:-1]
-                v, own, c = v[first], own[first], c[first]
+                v, own, c = _cheapest(v, own, c, best)
                 if len(v) > BEAM:
                     keep = np.sort(np.argsort(c, kind="stable")[:BEAM])
                     v, own, c = v[keep], own[keep], c[keep]
@@ -345,6 +353,7 @@ class Atlas:
         df, db = np.full(self.n, -1, np.int8), np.full(self.n, -1, np.int8)
         cf, cb = np.zeros(self.n), np.zeros(self.n)
         pf, pb = np.full(self.n, -1, np.int64), np.full(self.n, -1, np.int64)
+        best = np.full(self.n, np.inf)
         df[a] = db[b] = 0
         ff, fb = np.array([a]), np.array([b])
         lf = lb = 0
@@ -353,11 +362,11 @@ class Atlas:
             wb = int((self.in_ptr[fb + 1] - self.in_ptr[fb]).sum())
             if wf <= wb:
                 lf += 1
-                ff = self._grow(self.out_ptr, self.out_idx, ff, cf, df, lf, ok, pf)
+                ff = self._grow(self.out_ptr, self.out_idx, ff, cf, df, lf, ok, pf, best)
                 new = ff
             else:
                 lb += 1
-                fb = self._grow(self.in_ptr, self.in_idx, fb, cb, db, lb, ok, pb)
+                fb = self._grow(self.in_ptr, self.in_idx, fb, cb, db, lb, ok, pb, best)
                 new = fb
             if not direct:
                 if lf == 1:
@@ -367,7 +376,7 @@ class Atlas:
             meet = new[(df[new] >= 0) & (db[new] >= 0)]
             if len(meet):
                 # 出会った節の費用は両側で数えているので 1 回分を引く。
-                c = cf[meet] + cb[meet] - np.log2(4.0 + self.indeg[meet])
+                c = cf[meet] + cb[meet] - self.fame[meet]
                 m = int(meet[np.lexsort((meet, c))[0]])
                 head, tail = [m], []
                 while pf[head[-1]] >= 0:
