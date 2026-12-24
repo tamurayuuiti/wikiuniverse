@@ -236,6 +236,9 @@ def main(a):
                   f"p95={agg['p95']} max={agg['max']} (n={agg['n']})")
         if fails:
             sys.exit("some jobs failed; rerun to resume")
+        for fn in os.listdir(par_dir):      # 全ジョブ共有のアンカーは、起動のたびに作る
+            if fn.startswith("anchor_"):
+                os.remove(os.path.join(par_dir, fn))
 
     # ---- 4. scan-free merge (also writes layout_local_meta.json + telemetry)
     subprocess.run(script + ["--base", a.base,
