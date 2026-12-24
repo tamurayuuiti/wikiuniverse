@@ -43,7 +43,69 @@ def run_mod(mod, *args):
     return r.stdout
 
 
+def check_job_walls():
+    """並列ランチャ: walls_secs は、ジョブごとの起動から終了までの時間。"""
+    import contextlib
+    import io
+    import tempfile
+    import time
+    from types import SimpleNamespace
+
+    import wu.layout.parallel as lp
+    from wu.paths import Dirs
+
+    clock = [1000.0]
+    took = [31.0, 5.0, 12.0]                # 起動順と終了順が違う
+
+    class Job:
+        returncode = 0
+
+        def __init__(self, *_a, **_k):
+            self.end = clock[0] + took.pop(0)
+
+        def poll(self):
+            return 0 if clock[0] >= self.end else None
+
+        def communicate(self):
+            assert self.poll() == 0, "終わる前に待った"
+
+    def sleep(secs):
+        clock[0] += secs
+
+    want = list(took)
+    with tempfile.TemporaryDirectory(prefix="wu_walls_") as tmp:
+        dirs = Dirs(tmp)
+        lay = dirs.layout_run("r")
+        os.makedirs(lay)
+        os.makedirs(dirs.community_full)
+        open(os.path.join(lay, "galaxy_positions.parquet"), "wb").close()
+        np.save(os.path.join(dirs.community_full, "membership_g.npy"), np.arange(3))
+        real = {k: getattr(lp, k) for k in ("time", "subprocess", "share_anchors")}
+        lp.time = SimpleNamespace(time=lambda: clock[0], sleep=sleep, strftime=time.strftime)
+        lp.subprocess = SimpleNamespace(
+            Popen=Job, STDOUT=subprocess.STDOUT,
+            run=lambda *_a, **_k: SimpleNamespace(returncode=0))
+        lp.share_anchors = lambda *_a: None
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                lp.main(SimpleNamespace(
+                    base=tmp, run="r", galaxy_tag="g", jobs=3, fr_mode="ml",
+                    ml_threshold=2000, ml_niter=60, anchor_mode="sector",
+                    fr_norm="p98", sector_ratio=0.5))
+        finally:
+            for k, v in real.items():
+                setattr(lp, k, v)
+        with open(os.path.join(lay, "parallel_meta.json"), encoding="utf-8") as f:
+            meta = json.load(f)
+    walls = meta["walls_secs"]
+    # 監視の間隔(2 秒)だけ、実際より長くなりうる
+    assert all(0 <= w - t <= 2.0 for w, t in zip(walls, want, strict=True)), (walls, want)
+    assert [j["wall_secs"] for j in meta["jobs_detail"]] == walls, meta
+    assert meta["total_secs"] == max(walls), meta
+
+
 def main():
+    check_job_walls()
     if os.path.exists(BASE):
         import shutil
         shutil.rmtree(BASE)
