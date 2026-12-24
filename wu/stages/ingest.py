@@ -8,7 +8,7 @@
 #
 # 注意:
 # - download 以外のステージはネットワークを必要としない。
-# - body_edges の XML ダンプ(4.7GB)は契約 inputs に含めない(source/xml パラメータ
+# - body_edges の XML ダンプ(約 5GB)は契約 inputs に含めない(source/xml パラメータ
 #   で解決されるため)。無い場合は実行時に案内付きの FileNotFoundError で fail-fast
 #   する(SystemExit を上げない = ランナーが failed として台帳に記録できる)。
 # - parse の出力は 6 成果物(articles/article_ids/article_hashes/ns0_hashes/
@@ -20,7 +20,8 @@ from __future__ import annotations
 import datetime
 import os
 
-from ..dumpio import FILES, download_all, read_json, write_json
+from ..dumpio import (FILES, download_all, dump_date, dump_files, read_json,
+                      write_json)
 from ..pipeline.stage import Param, stage
 
 
@@ -29,17 +30,22 @@ from ..pipeline.stage import Param, stage
     title="Wikipedia ダンプの取得(resume/並列対応)",
     group="canonical",
     params=(
-        Param("files", str, "page,redirect,linktarget,pagelinks",
-              "取得するダンプのキー(カンマ区切り。dumpio.FILES 参照)"),
-        Param("workers", int, 3, "並列ダウンロード数"),
+        Param("files", str, "page,redirect,linktarget,pagelinks,categorylinks,articles",
+              "取得するダンプのキー(カンマ区切り。dumpio.JOBS 参照)"),
+        Param("date", str, None, "ダンプの日付(YYYYMMDD。省略時は揃っている最新)"),
+        Param("mirror", str, None,
+              "公式ミラーの URL(jawiki/ まで。本家は 1 接続が遅い。ハッシュは本家の記録で検証)"),
+        Param("workers", int, 3, "並列ダウンロード数(配布元の上限は 3)"),
     ),
     inputs=(),
-    outputs=("dump.page", "dump.redirect", "dump.linktarget", "dump.pagelinks"),
+    outputs=("dump.page", "dump.redirect", "dump.linktarget", "dump.pagelinks",
+             "dump.categorylinks"),
 )
 def run_download(ctx) -> None:
     ctx.dirs.ensure(ctx.dirs.dump)
     download_all(ctx.params["files"].split(","), ctx.dirs.dump,
-                 workers=ctx.params["workers"])
+                 workers=ctx.params["workers"], date=ctx.params["date"],
+                 mirror=ctx.params["mirror"])
 
 
 @stage(
@@ -48,7 +54,7 @@ def run_download(ctx) -> None:
     group="canonical",
     params=(
         Param("dump_date", str, None,
-              "ダンプ日付(meta.json に記録。省略時は既存値/unknown)"),
+              "ダンプ日付(meta.json に記録。省略時は取得の台帳の日付)"),
     ),
     inputs=("dump.page", "dump.redirect", "dump.linktarget"),
     outputs=("parsed.articles", "parsed.article_ids", "parsed.article_hashes",
@@ -66,8 +72,8 @@ def run_parse(ctx) -> None:
     build_redirect_artifacts(dirs.dump_file(FILES["redirect"]), dirs.parsed,
                              dirs.meta)
     meta = read_json(dirs.meta, {}) or {}
-    meta["dump_date"] = (ctx.params.get("dump_date") or meta.get("dump_date")
-                         or "unknown")
+    meta["dump_date"] = (ctx.params.get("dump_date") or dump_date(dirs.dump)
+                         or meta.get("dump_date") or "unknown")
     meta["parsed_at"] = datetime.datetime.now().isoformat(timespec="seconds")
     meta.setdefault("files", {})
     for k in ("page", "redirect", "linktarget", "pagelinks"):
@@ -119,15 +125,15 @@ def run_categories(ctx) -> None:
 
 @stage(
     name="body_edges",
-    title="pages-articles XML → 本文 [[リンク]] の解決済みエッジ(テンプレート除去グラフ)",
+    title="記事本文(XML)→ 本文 [[リンク]] の解決済みエッジ(テンプレート除去グラフ)",
     group="optional",
     params=(
-        Param("source", str, "pages-articles",
-              "XML ダンプのキー(pages-articles|pages-articles1)",
-              choices=("pages-articles", "pages-articles1")),
-        Param("xml", str, None, "XML ファイルの明示パス(source より優先)"),
+        Param("source", str, "articles",
+              "XML ダンプのキー(articles = 分割版。並列に読める / pages-articles = 1 本もの)",
+              choices=("articles", "pages-articles")),
+        Param("xml", str, None, "XML ファイルの明示パス(カンマ区切り。source より優先)"),
         Param("out_name", str, "edges_body_directed.bin", "出力ファイル名"),
-        Param("limit_pages", int, 0, "処理ページ数の上限(0=全て。スモーク用)"),
+        Param("jobs", int, 0, "並列数(0 = CPU に合わせる)"),
         Param("strip_refs", bool, False, "引用(<ref>)内のリンクも除去する"),
     ),
     inputs=("parsed.ns0_hashes",),
@@ -135,18 +141,15 @@ def run_categories(ctx) -> None:
 )
 def run_body_edges(ctx) -> None:
     from ..xmlparse import build_body_edges
-    dirs = ctx.dirs
+    dirs, p = ctx.dirs, ctx.params
     dirs.ensure(dirs.graph)
-    xml = ctx.params.get("xml") or str(dirs.dump_file(
-        FILES[ctx.params["source"]]))
-    if not os.path.exists(xml):
+    xml = p["xml"].split(",") if p.get("xml") else dump_files(dirs.dump, p["source"])
+    missing = [x for x in xml if not os.path.exists(x)]
+    if missing or not xml:
         # SystemExit ではなく例外にする(ランナーが failed として記録・案内できる)
         raise FileNotFoundError(
-            f"XML ダンプがありません: {xml}\n"
-            f"  取得: python -m wu run download --set "
-            f"download.files={ctx.params['source']}")
-    build_body_edges(xml, dirs.parsed,
-                     os.path.join(str(dirs.graph), ctx.params["out_name"]),
-                     os.path.join(str(dirs.graph), "body_checkpoint.json"),
-                     limit_pages=ctx.params["limit_pages"],
-                     strip_refs=ctx.params["strip_refs"])
+            f"XML ダンプがありません: {missing or p['source']}\n"
+            f"  取得: python -m wu run download --set download.files={p['source']}")
+    build_body_edges(xml, dirs.parsed, os.path.join(str(dirs.graph), p["out_name"]),
+                     os.path.join(str(dirs.graph), "body_meta.json"),
+                     strip_refs=p["strip_refs"], jobs=p["jobs"])

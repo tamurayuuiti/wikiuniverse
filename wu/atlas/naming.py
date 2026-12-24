@@ -3,12 +3,13 @@
 # 責務:
 # - 記事の種別判定(年・日付・一覧などの「交差点」記事)。
 # - 銀河の表示名: 名前の重複と、主題名として読めない名前を代表記事で補う。
-# - 分野(銀河団のまとまりと色)の設定読み込み。
+# - 分野(銀河団のまとまりと色)と、銀河団の名前の設定読み込み。
 #
 # 注意:
 # - カタログ(data/final/)の name は変更しない。ここは表示だけの層である。
-# - 分野の割り当ては configs/fields.json が正。macro_id は分割 run に依存する
-#   ため、再分割したら見直す(未割り当ての銀河団は「その他」になる)。
+# - 分野の一覧は configs/fields.json、銀河団の名前と分野は configs/macros.json が正。
+#   macro_id は分割をやり直すたびに変わるため使わず、目印の記事で結びつける
+#   (目印の入らなかった銀河団は代表記事の名前と「その他」になる)。
 
 from __future__ import annotations
 
@@ -18,7 +19,7 @@ import unicodedata
 from collections import Counter
 from pathlib import Path
 
-FIELDS_PATH = Path(__file__).resolve().parents[2] / "configs" / "fields.json"
+CONFIGS = Path(__file__).resolve().parents[2] / "configs"
 OTHER = {"key": "other", "name": "その他", "color": "#9aa4b8"}
 
 # ほとんどの記事と縁がある「交差点」。関連記事や航路に出すと面白みが消える。
@@ -100,16 +101,46 @@ def galaxy_labels(names, sources, hubs, reps) -> list[str]:
     return out
 
 
-def load_fields(path: Path = FIELDS_PATH) -> tuple[list[dict], dict[int, int]]:
-    """(分野の一覧, macro_id → 分野 index)。末尾は必ず「その他」。"""
-    fields, of = [], {}
-    if path.exists():
-        with open(path, encoding="utf-8") as f:
-            for i, ent in enumerate(json.load(f)["fields"]):
-                fields.append({k: ent[k] for k in ("key", "name", "color")})
-                for m in ent["macros"]:
-                    if m in of:
-                        raise ValueError(f"fields.json: macro {m} が重複")
-                    of[int(m)] = i
-    fields.append(dict(OTHER))
-    return fields, of
+def load_fields(configs: Path = CONFIGS) -> tuple[list[dict], list[dict]]:
+    """(分野の一覧, 銀河団の設定 {label, field, size, anchors})。
+
+    分野の末尾は必ず「その他」。銀河団の field は分野の index に直してある。
+    """
+    with open(configs / "fields.json", encoding="utf-8") as f:
+        fields = [{k: ent[k] for k in ("key", "name", "color")} for ent in json.load(f)["fields"]]
+    at = {f["key"]: i for i, f in enumerate(fields)}
+    with open(configs / "macros.json", encoding="utf-8") as f:
+        known = [{**ent, "field": at[ent["field"]]} for ent in json.load(f)["macros"]]
+    return [*fields, dict(OTHER)], known
+
+
+def place_macros(known: list[dict], macro_of: dict[str, int]
+                 ) -> tuple[dict[int, str], dict[int, int]]:
+    """銀河団の設定を、今の分割の銀河団へ結びつける: (macro_id → 名前, macro_id → 分野)。
+
+    macro_of は目印の記事名 → いま属する macro_id。名前は、互いに相手がいちばん多くの
+    目印を分け合う組にだけ付ける(分かれた銀河団の両方に同じ名前を付けない)。
+    目印は元の大きさ(size)で重みを付ける(大きな銀河団に吸収された小さな銀河団の
+    名前と分野が、全体のものにならないように)。
+    """
+    votes: dict[int, Counter] = {}
+    for k, ent in enumerate(known):
+        for t in ent["anchors"]:
+            if t in macro_of:
+                votes.setdefault(macro_of[t], Counter())[k] += (
+                    ent["size"] / len(ent["anchors"]))
+    home = {}      # 設定 → 目印がいちばん多く入った銀河団
+    for k in range(len(known)):
+        got = [(c[k], -m) for m, c in votes.items() if c[k]]
+        if got:
+            home[k] = -max(got)[1]
+    label, field = {}, {}
+    for m, c in votes.items():
+        top = min(c, key=lambda k: (-c[k], k))
+        if home[top] == m:
+            label[m] = known[top]["label"]
+        by_field = Counter()
+        for k, v in c.items():
+            by_field[known[k]["field"]] += v
+        field[m] = min(by_field, key=lambda f: (-by_field[f], f))
+    return label, field

@@ -5,5 +5,5 @@
     "採用切替(run の差し替え)はこのファイルの編集 + commit で行う",
     "(旧: wu/paths.py のコード定数。2026-10-02 に設定へ移行)。"
   ],
-  "active_layout_run": "20261224_affinity"
+  "active_layout_run": "20261224_dump202612"
 }

@@ -112,6 +112,10 @@ def answers(at, titles):
         words += [t, t[:2], t[i:i + 2], t.lower()]
     words = [w for w in dict.fromkeys(words) if naming.normalize(w)]
     pairs = [(int(a), int(b)) for a, b in rng.integers(0, N, (160, 2)) if a != b]
+    # 行き先が交差点(2 歩先の表に載らない記事)
+    cross = np.flatnonzero(at.cross & (at.indeg > 0))
+    starts = np.flatnonzero((at.indeg >= site.TWO_IN) & (at.outdeg >= site.TWO_OUT) & ~at.cross)
+    pairs += [(int(rng.choice(starts)), int(b)) for b in rng.choice(cross, 40)]
     return {
         "search": [[w, at.search(w, 8)] for w in words],
         "lookup": [[w, at.alias(w)] for w in words],
@@ -124,7 +128,7 @@ def answers(at, titles):
 def check_related(d, at):
     """書き出しに使うまとめ計算が、1 件ずつの計算と同じ記事を選ぶ。"""
     work = d.ensure(d.site / "work")
-    np.save(work / "ones.npy", np.ones(len(at.out_idx)))
+    site._prepare_related(d.atlas, work)
     site._init_related(d.atlas, work)
     got = site.related_ids(0, N)
     for i in range(N):

@@ -17,7 +17,8 @@
 
 run 非依存の共有事前計算:
   1. 共有 prep 成果物(グループ済みクロスペア + 内部バケット)はジョブ spawn 前に
-     ここで1回だけ構築する(ジョブはメモリマップするだけ)、
+     ここで1回だけ構築する(ジョブはメモリマップするだけ)。run に依存する
+     アンカーも同じく1回だけ作って共有する、
   2. 銀河のジョブ割当は、実測 FR コストモデル cost ~ n_articles^1.93 に対する
      貪欲 LPT ビンパッキング(id 数の等分割ではない)。全体所要時間を決めて
      しまうストラグラを解消する、
@@ -43,6 +44,7 @@ import time
 
 from ..dumpio import read_json, write_json  # noqa: E402
 from ..paths import ACTIVE_LAYOUT_RUN, Dirs  # noqa: E402
+from .layout_local import share_anchors  # noqa: E402
 
 COST_EXP = 1.93  # measured FR scaling: t ~ c * n^1.93
 
@@ -104,6 +106,9 @@ def main(a):
         if os.path.isdir(par_dir):
             shutil.rmtree(par_dir)
         os.makedirs(par_dir, exist_ok=True)
+        t0 = time.time()
+        share_anchors(dirs, a.galaxy_tag, lay, par_dir, a.anchor_mode, a.sector_ratio)
+        print(f"[parallel] anchors ready ({time.time() - t0:.1f}s)", flush=True)
         specs = []
         for k, b in enumerate(bins):
             if not b:

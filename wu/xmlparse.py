@@ -15,8 +15,11 @@
     記事単位の重複排除
   int32 (src_page_id, dst_page_id) ペアを追記 -> graph/edges_body_directed.bin
 
-チェックポイント/resume: 処理済み <page> 数を記録する。再開時はストリームを
-高速送りする(skip されたページも解凍はされるが処理はされない)。
+並列化: multistream 版のダンプは、約 100 ページごとの短い bz2 をつないだもの。
+ファイルをバイト位置で区切り、各担当が「自分の範囲で始まる bz2」を先頭の印で見つけて
+解く。範囲をまたぐページは、ページの始まりを持つ担当が最後まで読む。結果はファイルの
+順に書くので、並列数によらず同じになる。1 本の bz2 でできたファイル(pages-articles)も
+読めるが、分けられないので 1 担当で進む。
 """
 from __future__ import annotations
 
@@ -25,10 +28,11 @@ import os
 import re
 import time
 import xml.etree.ElementTree as ET
+from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-from .dumpio import read_json, write_json
+from .dumpio import write_json
 from .sqlparse import h64
 
 # ---- namespace prefix skip list (built programmatically; correctness comes
@@ -59,19 +63,6 @@ NOWIKI_RE = re.compile(rb"<nowiki\s*/>|<nowiki\b[^>]*>.*?</nowiki>", re.S)
 INCLUDEONLY_RE = re.compile(rb"<includeonly\b[^>]*>.*?</includeonly>", re.S)
 LINK_RE = re.compile(rb"\[\[([^\[\]|]+)(?:\|[^\[\]]*)?\]\]")
 UNDERSCORES_RE = re.compile(rb"_+")
-
-
-class CountingReader:
-    """読んだ解凍後バイト数をカウントする(進捗報告用)。"""
-
-    def __init__(self, f):
-        self.f = f
-        self.n = 0
-
-    def read(self, size=-1):
-        b = self.f.read(size)
-        self.n += len(b)
-        return b
 
 
 def normalize_target(t: bytes) -> bytes | None:
@@ -105,172 +96,187 @@ def _prefix_skipped(t: bytes) -> bool:
     return pl.isascii() and pl in NS_PREFIXES_LOWER
 
 
-def build_body_edges(xml_bz2_path: str, parsed_dir: str, out_bin: str,
-                     ckpt_path: str, limit_pages: int = 0,
-                     flush_every: int = 20_000, log_every: float = 30.0,
-                     strip_refs: bool = False):
-    t0 = time.time()
+# ---- ダンプの分割読み ---------------------------------------------------------
+
+SPAN = 24 << 20      # 1 回の担当が受け持つ、圧縮されたままの大きさ
+READ = 1 << 20
+MAGIC = re.compile(rb"BZh[1-9]1AY&SY")   # bz2 の先頭 + 最初のブロックの印
+MAGIC_LEN = 10
+
+
+def _find_stream(f, start: int, end: int) -> int:
+    """[start, end) で始まる最初の bz2 の位置。無ければ -1。"""
+    f.seek(start)
+    at, tail = start, b""
+    while at - len(tail) < end:
+        data = f.read(READ)
+        if not data:
+            return -1
+        buf = tail + data
+        m = MAGIC.search(buf)
+        if m:
+            pos = at - len(tail) + m.start()
+            return pos if pos < end else -1
+        tail = buf[-(MAGIC_LEN - 1):]
+        at += len(data)
+    return -1
+
+
+def _streams(f, start: int):
+    """start から bz2 を順に解く。(その bz2 の開始位置, 解いた中身の断片) を返す。"""
+    f.seek(start)
+    pos, raw = start, b""
+    while True:
+        dec, used = bz2.BZ2Decompressor(), 0
+        while not dec.eof:
+            if not raw:
+                raw = f.read(READ)
+                if not raw:
+                    if used:
+                        raise EOFError(f"bz2 が途中で切れています(位置 {pos:,})")
+                    return
+            used += len(raw)
+            out = dec.decompress(raw)
+            raw = dec.unused_data if dec.eof else b""
+            used -= len(raw)
+            yield pos, out
+        pos += used
+
+
+def iter_pages(path: str, start: int, end: int):
+    """[start, end) で始まる bz2 の中で始まるページを、<page>…</page> のまま返す。"""
+    with open(path, "rb") as f:
+        first = _find_stream(f, start, end)
+        if first < 0:
+            return
+        buf = b""
+        for pos, data in _streams(f, first):
+            # 担当の範囲を過ぎたら、始まっているページの続きだけを読む。始まりの印が
+            # ちょうど切れ目にかかることもあるので、「<」以降が残る限りは続ける。
+            if pos >= end:
+                at = buf.find(b"<page>")
+                if at < 0:
+                    at = buf.rfind(b"<")
+                    if at < 0 or not b"<page>".startswith(buf[at:]):
+                        return
+                buf = buf[at:] + data
+                stop = buf.find(b"</page>")
+                if buf.startswith(b"<page>") and stop >= 0:
+                    yield buf[: stop + 7]
+                    return
+                if not buf.startswith(b"<page>"[: len(buf)]):
+                    return
+                continue
+            buf += data
+            at = 0
+            while (i := buf.find(b"<page>", at)) >= 0 and (j := buf.find(b"</page>", i)) >= 0:
+                yield buf[i : j + 7]
+                at = j + 7
+            buf = buf[at:]
+
+
+# ---- リンクの解決 -------------------------------------------------------------
+
+COUNTERS = ("pages_seen", "ns_nonzero_skipped", "redirect_pages_skipped", "articles",
+            "links_found", "links_prefixed_skipped", "links_redlink",
+            "links_dangling_redirect", "links_self", "links_dup_within_article",
+            "edges_kept")
+_W = {}
+
+
+def _init(parsed_dir, strip_refs):
     z = np.load(os.path.join(parsed_dir, "ns0_all_hashes.npz"))
-    all_h, all_pid = z["hashes"], z["page_ids"]
     rd = np.load(os.path.join(parsed_dir, "rd_map.npz"))
-    rd_from, rd_final = rd["rd_from"], rd["rd_final"]
+    _W.update(h=z["hashes"], pid=z["page_ids"], rd_from=rd["rd_from"],
+              rd_final=rd["rd_final"], strip_refs=strip_refs)
 
-    counters = {
-        "pages_seen": 0, "pages_processed": 0, "ns_nonzero_skipped": 0,
-        "redirect_pages_skipped": 0, "articles": 0, "links_found": 0,
-        "links_prefixed_skipped": 0, "links_redlink": 0,
-        "links_dangling_redirect": 0, "links_self": 0,
-        "links_dup_within_article": 0, "edges_kept": 0,
-    }
-    ck = read_json(ckpt_path, None)
-    skip_pages = 0
-    if ck and ck.get("state") not in (None, "done"):
-        skip_pages = int(ck.get("pages_processed", 0))
-        counters.update(ck.get("counters", {}))
-        print(f"[body] resume: fast-forwarding past first {skip_pages:,} pages")
-    elif ck and ck.get("state") == "done":
-        print("[body] already done; delete checkpoint to redo")
-        counters.update(ck.get("counters", {}))
-        return counters
 
-    os.makedirs(os.path.dirname(out_bin), exist_ok=True)
-    fout = open(out_bin, "r+b" if (skip_pages and os.path.exists(out_bin)) else "wb")
-    if skip_pages:
-        fout.seek(counters["edges_kept"] * 8)
-        fout.truncate()
-
-    CAP = 1 << 20
-    buf_src = np.empty(CAP, dtype=np.int64)
-    buf_dst = np.empty(CAP, dtype=np.int64)
-    buf_n = 0
-    last_log = t0
-    stop = False
-
-    def flush():
-        nonlocal buf_n
-        if buf_n:
-            out = np.empty(buf_n * 2, dtype=np.int32)
-            out[0::2] = buf_src[:buf_n].astype(np.int32)
-            out[1::2] = buf_dst[:buf_n].astype(np.int32)
-            out.tofile(fout)
-            buf_n = 0
-
-    reader = CountingReader(bz2.open(xml_bz2_path, "rb"))
-    it = ET.iterparse(reader, events=("start", "end"))
-    _, root = next(it)  # <mediawiki> (may carry a default xmlns)
-    rt = root.tag
-    ns_uri = rt[1 : rt.index("}")] if rt.startswith("{") else ""
-    P = f"{{{ns_uri}}}" if ns_uri else ""
-    PAGE, NS_T, ID_T = P + "page", P + "ns", P + "id"
-    REV_TEXT = f"{P}revision/{P}text"
-
-    for ev, elem in it:
-        if ev != "end" or elem.tag != PAGE:
+def _targets(text: str, c: dict) -> np.ndarray:
+    """記事の本文 → リンク先の page_id(リダイレクト解決済み。重複・自分自身を含む)。"""
+    tb = text.encode("utf-8")
+    tb = INCLUDEONLY_RE.sub(b"", COMMENT_RE.sub(b"", NOWIKI_RE.sub(b"", tb)))
+    if _W["strip_refs"]:
+        tb = REF_RE.sub(b"", tb)
+    raw = LINK_RE.findall(tb)
+    c["links_found"] += len(raw)
+    hashes = []
+    for t in map(normalize_target, raw):
+        if t is None:
             continue
-        counters["pages_seen"] += 1
-        page_no = counters["pages_seen"]
-        try:
-            if page_no <= skip_pages:
-                continue
-            if limit_pages and counters["pages_processed"] >= limit_pages:
-                stop = True
-                break
-            ns_txt = elem.findtext(NS_T)
-            if ns_txt is None or ns_txt.strip() != "0":
-                counters["ns_nonzero_skipped"] += 1
-                continue
-            if elem.find(P + "redirect") is not None:
-                counters["redirect_pages_skipped"] += 1
-                continue
-            pid = int(elem.findtext(ID_T))
-            text = elem.findtext(REV_TEXT)
-            counters["pages_processed"] += 1
-            counters["articles"] += 1
-            if not text:
-                continue
-            tb = text.encode("utf-8")
-            tb = INCLUDEONLY_RE.sub(b"", COMMENT_RE.sub(b"", NOWIKI_RE.sub(b"", tb)))
-            if strip_refs:
-                tb = REF_RE.sub(b"", tb)
-            targets = LINK_RE.findall(tb)
-            if not targets:
-                continue
-            counters["links_found"] += len(targets)
-            hashes = []
-            for raw in targets:
-                t = normalize_target(raw)
-                if t is None:
-                    continue
-                if _prefix_skipped(t):
-                    counters["links_prefixed_skipped"] += 1
-                    continue
-                hashes.append(h64(t))
-            if not hashes:
-                continue
-            hv = np.fromiter(hashes, dtype=np.uint64, count=len(hashes))
-            pos = np.searchsorted(all_h, hv)
-            pc = np.clip(pos, 0, len(all_h) - 1)
-            found = all_h[pc] == hv
-            counters["links_redlink"] += int((~found).sum())
-            dst = all_pid[pc[found]]
-            if len(rd_from) and len(dst):
-                p2 = np.searchsorted(rd_from, dst)
-                p2c = np.clip(p2, 0, len(rd_from) - 1)
-                hit = rd_from[p2c] == dst
-                if hit.any():
-                    fin = rd_final[p2c]
-                    dst = np.where(hit, fin, dst)
-                    bad = hit & (fin == 0)
-                    counters["links_dangling_redirect"] += int(bad.sum())
-                    dst = dst[~bad]
-            sl = dst == pid
-            counters["links_self"] += int(sl.sum())
-            dst = dst[~sl]
-            if len(dst):
-                udst = np.unique(dst)
-                counters["links_dup_within_article"] += int(len(dst) - len(udst))
-                k = len(udst)
-                if buf_n + k > CAP:
-                    flush()
-                buf_src[buf_n : buf_n + k] = pid
-                buf_dst[buf_n : buf_n + k] = udst
-                buf_n += k
-                counters["edges_kept"] += k
-        finally:
-            elem.clear()
-            root.clear()
+        if _prefix_skipped(t):
+            c["links_prefixed_skipped"] += 1
+        else:
+            hashes.append(h64(t))
+    all_h, rd_from = _W["h"], _W["rd_from"]
+    hv = np.array(hashes, np.uint64)
+    at = np.clip(np.searchsorted(all_h, hv), 0, len(all_h) - 1)
+    found = all_h[at] == hv
+    c["links_redlink"] += int((~found).sum())
+    dst = _W["pid"][at[found]]
+    if len(rd_from) and len(dst):
+        at = np.clip(np.searchsorted(rd_from, dst), 0, len(rd_from) - 1)
+        hit = rd_from[at] == dst
+        dst = np.where(hit, _W["rd_final"][at], dst)
+        bad = hit & (dst == 0)
+        c["links_dangling_redirect"] += int(bad.sum())
+        dst = dst[~bad]
+    return dst
 
-        if counters["pages_seen"] % flush_every == 0:
-            flush()
-            now = time.time()
-            if now - last_log > log_every:
-                fout.flush()
-                write_json(ckpt_path, {"pages_processed": counters["pages_processed"],
-                                       "counters": counters, "state": "running"})
-                rate = counters["pages_processed"] / max(now - t0, 1e-9)
-                print(f"  body: pages={counters['pages_processed']:,} "
-                      f"edges={counters['edges_kept']:,} ({rate:.0f} pages/s, "
-                      f"{reader.n/1e9:.2f}GB decomp, {now-t0:.0f}s)", flush=True)
-                last_log = now
-        if stop:
-            break
 
-    flush()
-    fout.flush()
-    fout.close()
-    state = "limit_reached" if stop else "done"
-    counters["pages_processed"] = counters["pages_processed"]
-    write_json(ckpt_path, {"pages_processed": counters["pages_processed"],
-                           "counters": counters, "state": state,
-                           "secs": round(time.time() - t0, 1),
-                           "decomp_bytes": reader.n,
-                           "out_bytes": os.path.getsize(out_bin),
-                           "source": os.path.basename(xml_bz2_path),
+def _span_edges(task):
+    """担当の範囲 → (int32 の (src, dst) の並び, 件数の内訳)。"""
+    c = dict.fromkeys(COUNTERS, 0)
+    out = []
+    for raw in iter_pages(*task):
+        page = ET.fromstring(raw)
+        c["pages_seen"] += 1
+        if page.findtext("ns", "").strip() != "0":
+            c["ns_nonzero_skipped"] += 1
+            continue
+        if page.find("redirect") is not None:
+            c["redirect_pages_skipped"] += 1
+            continue
+        c["articles"] += 1
+        pid = int(page.findtext("id"))
+        dst = _targets(page.findtext("revision/text") or "", c)
+        other = dst[dst != pid]
+        uniq = np.unique(other)
+        c["links_self"] += len(dst) - len(other)
+        c["links_dup_within_article"] += len(other) - len(uniq)
+        c["edges_kept"] += len(uniq)
+        out.append(np.stack([np.full(len(uniq), pid), uniq], axis=1).astype(np.int32))
+    return b"".join(x.tobytes() for x in out), c
+
+
+def build_body_edges(xml_paths, parsed_dir: str, out_bin: str, meta_path: str,
+                     strip_refs: bool = False, jobs: int = 0, span: int = SPAN):
+    """XML ダンプ(1 つ以上の bz2。ページの並び順に渡す)→ 本文リンクのエッジ。"""
+    t0 = last = time.time()
+    tasks = [(str(p), a, min(a + span, size)) for p in xml_paths
+             for size in [os.path.getsize(p)] for a in range(0, size, span)]
+    counters = dict.fromkeys(COUNTERS, 0)
+    os.makedirs(os.path.dirname(out_bin), exist_ok=True)
+    tmp = f"{out_bin}.tmp"      # 途中で止まったものを、完成品と間違えない
+    jobs = jobs or max(1, min(12, (os.cpu_count() or 2) - 2))
+    with open(tmp, "wb") as fout, ProcessPoolExecutor(
+            min(jobs, len(tasks)), initializer=_init,
+            initargs=(str(parsed_dir), strip_refs)) as pool:
+        for k, (blob, c) in enumerate(pool.map(_span_edges, tasks), 1):
+            fout.write(blob)
+            for key, v in c.items():
+                counters[key] += v
+            if time.time() - last > 30:
+                last = time.time()
+                print(f"  body: {k / len(tasks):.0%} articles={counters['articles']:,} "
+                      f"edges={counters['edges_kept']:,} ({last - t0:.0f}s)", flush=True)
+    os.replace(tmp, out_bin)
+    write_json(meta_path, {"counters": counters, "secs": round(time.time() - t0, 1),
+                           "jobs": jobs, "out_bytes": os.path.getsize(out_bin),
+                           "sources": [os.path.basename(p) for p in xml_paths],
                            "strip_refs": strip_refs})
-    avg = counters["edges_kept"] / max(1, counters["articles"])
-    print(f"[body] {state}: articles={counters['articles']:,} "
-          f"edges={counters['edges_kept']:,} avg_body_outdeg={avg:.1f} "
+    print(f"[body] done: articles={counters['articles']:,} edges={counters['edges_kept']:,} "
+          f"avg_body_outdeg={counters['edges_kept'] / max(1, counters['articles']):.1f} "
           f"redlinks={counters['links_redlink']:,} "
           f"prefixed_skipped={counters['links_prefixed_skipped']:,} "
-          f"({time.time()-t0:.0f}s)")
+          f"({time.time() - t0:.0f}s)")
     return counters

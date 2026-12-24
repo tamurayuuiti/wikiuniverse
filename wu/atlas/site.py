@@ -344,29 +344,47 @@ def _tables(root, out):
 _W = {}
 
 
+def _prepare_related(root, work):
+    """関連記事の点数を 1 回の行列積で出すための行列を、計算の担当が共有する形で書く。
+
+    行 = 共通点(先頭の n 行はリンク先として、次の n 行はリンク元として)と、直接の
+    リンク(残りの n 行 = 単位行列)。列 = 相手。相手の大きさで先に割り、相手に
+    ならない交差点は除いておく。
+    """
+    at = Atlas(root)
+    norm = np.sqrt(at.outdeg + 2.0 * np.sqrt(at.indeg) + 25.0)
+    ptr, idx = [np.zeros(1, np.int64)], []
+    for p, i in ((at.in_ptr, at.in_idx), (at.out_ptr, at.out_idx),
+                 (np.arange(at.n + 1), np.arange(at.n, dtype=np.int32))):
+        keep = ~at.cross[i]
+        ptr.append(np.concatenate([[0], np.cumsum(keep)])[p[1:]] + ptr[-1][-1])
+        idx.append(np.asarray(i)[keep])
+    idx = np.concatenate(idx)
+    np.save(work / "ptr.npy", np.concatenate(ptr).astype(np.int32))   # 2^31 本まで
+    np.save(work / "idx.npy", idx)
+    np.save(work / "val.npy", 1.0 / norm[idx])
+
+
 def _init_related(root, work):
     from scipy.sparse import csr_matrix
     at = Atlas(root)
-    one = np.load(Path(work) / "ones.npy", mmap_mode="r")
-    shape = (at.n, at.n)
-
-    def mat(ptr, idx):
-        m = csr_matrix(shape, dtype=np.float64)
-        m.data, m.indices, m.indptr = one, idx, ptr.astype(np.int32)
-        return m
-    _W.update(at=at, acc=np.zeros(at.n), out=mat(at.out_ptr, at.out_idx), inn=mat(at.in_ptr, at.in_idx),
-              norm=np.sqrt(at.outdeg + 2.0 * np.sqrt(at.indeg) + 25.0))
+    m = csr_matrix((3 * at.n, at.n))
+    m.data, m.indices, m.indptr = (np.load(Path(work) / f"{k}.npy", mmap_mode="r")
+                                   for k in ("val", "idx", "ptr"))
+    _W.update(at=at, near=m, mark=np.zeros(at.n, bool))
 
 
 def related_ids(s: int, e: int) -> list[np.ndarray]:
     """記事 s..e-1 の関連記事(昇順)。選び方は query.Atlas.related と同じ。"""
     from scipy.sparse import csr_matrix
-    at, n = _W["at"], _W["at"].n
-    rows = np.arange(s, e)
-
-    def near(ptr, idx, deg, back, scale):
-        """共通点 m を経て届く相手の、重みの和。"""
+    at, n, mark = _W["at"], _W["at"].n, _W["mark"]
+    rows, parts = np.arange(s, e), []
+    trust = 25.0 / (25.0 + at.outdeg[s:e])
+    for k, (ptr, idx, deg, scale, direct) in enumerate((
+            (at.out_ptr, at.out_idx, at.indeg, np.ones(e - s), 0.6),
+            (at.in_ptr, at.in_idx, at.outdeg, trust, 0.4))):
         m, own = _gather(ptr, idx, rows)
+        parts.append((m + 2 * n, own, np.full(len(m), direct)))
         ok = (deg[m] <= SHARED_CAP) & ~at.cross[m]
         m, own = m[ok], own[ok]
         for r in np.flatnonzero(np.bincount(own, minlength=e - s) > SHARED_MAX):
@@ -375,32 +393,20 @@ def related_ids(s: int, e: int) -> list[np.ndarray]:
             keep = np.ones(len(m), bool)
             keep[drop] = False
             m, own = m[keep], own[keep]
-        w = scale[own] / np.log(2.0 + deg[m])
-        left = csr_matrix((w, m, np.searchsorted(own, np.arange(e - s + 1))),
-                          shape=(e - s, n))
-        return left @ back
-
-    trust = 25.0 / (25.0 + at.outdeg[s:e])
-    A = near(at.out_ptr, at.out_idx, at.indeg, _W["inn"], np.ones(e - s))
-    B = near(at.in_ptr, at.in_idx, at.outdeg, _W["out"], trust)
-    acc, res = _W["acc"], []      # acc = 相手ごとの点数。使った所だけ 0 に戻して使い回す
+        parts.append((m + k * n, own, scale[own] / np.log(2.0 + deg[m])))
+    m, own, w = (np.concatenate(x) for x in zip(*parts))
+    o = np.argsort(own, kind="stable")
+    left = csr_matrix((w[o], m[o], np.searchsorted(own[o], np.arange(e - s + 1))),
+                      shape=(e - s, 3 * n))
+    near, res = left @ _W["near"], []
     for r in range(e - s):
-        i, seen = s + r, []
-
-        def add(j, w):
-            seen.append(j[acc[j] == 0])
-            acc[j] += w
-        out, inn = at.outs(i), at.ins(i)
-        for M in (A, B):
-            a, b = M.indptr[r], M.indptr[r + 1]
-            add(M.indices[a:b], M.data[a:b])
-        add(out, 0.6)
-        add(inn, 0.4)
-        acc[np.intersect1d(out, inn, assume_unique=True)] *= 2
-        j = np.concatenate(seen)
-        v = acc[j] / _W["norm"][j]
-        acc[j] = 0
-        v[at.cross[j] | (j == i)] = 0
+        i, a, b = s + r, near.indptr[r], near.indptr[r + 1]
+        j, v = near.indices[a:b], near.data[a:b]
+        both = np.intersect1d(at.outs(i), at.ins(i), assume_unique=True)
+        mark[both] = True
+        v[mark[j]] *= 2
+        mark[both] = False
+        v[j == i] = 0
         if len(v) > RELATED:
             t = np.argpartition(-v, RELATED - 1)[:RELATED]
             j, v = j[t], v[t]
@@ -427,7 +433,7 @@ def _encode_related(span):
 
 def _related(root, out, work, jobs, piece, log):
     at = Atlas(root)
-    np.save(work / "ones.npy", np.ones(len(at.out_idx)))
+    _prepare_related(root, work)
     # 有名な記事ほど重いので、手間がほぼ揃うように区切る。
     c = cut(np.minimum(at.indeg, 3000) + np.minimum(at.outdeg, 3000) + 20, 40_000)
     c = np.unique(np.concatenate([c, np.arange(0, at.n, 400), [at.n]]))

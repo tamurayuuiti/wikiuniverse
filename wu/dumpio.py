@@ -5,13 +5,18 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import threading
 import time
+import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 DEFAULT_UA = "WikiGraphResearch/0.1 (https://example.org; research@example.org) python-urllib"
-DUMP_BASE = "https://dumps.wikimedia.org/jawiki/latest/"
+DUMP_HOST = "https://dumps.wikimedia.org/jawiki/"
+RECORD = "dump.json"   # 取得したダンプの日付とファイルの台帳(dump/ 直下)
 
+# キー → 保存名。中身がどの日付のものかは、保存名ではなく台帳(RECORD)が持つ。
 FILES = {
     "page": "jawiki-latest-page.sql.gz",
     "redirect": "jawiki-latest-redirect.sql.gz",
@@ -19,78 +24,159 @@ FILES = {
     "pagelinks": "jawiki-latest-pagelinks.sql.gz",
     "categorylinks": "jawiki-latest-categorylinks.sql.gz",
     "pages-articles": "jawiki-latest-pages-articles.xml.bz2",
-    "pages-articles1": "jawiki-latest-pages-articles1.xml-p1p114794.bz2",
+}
+# キー → dumpstatus.json のジョブ名。articles は記事の範囲ごとの複数ファイル(名前は
+# 日付で変わる)。短い bz2 をつないだ multistream 版なので、途中から並列に読める。
+JOBS = {
+    "page": "pagetable", "redirect": "redirecttable", "linktarget": "linktargettable",
+    "pagelinks": "pagelinkstable", "categorylinks": "categorylinkstable",
+    "pages-articles": "articlesdumprecombine", "articles": "articlesmultistreamdump",
 }
 
 
-def download_file(url: str, dest: str, ua: str = DEFAULT_UA, log=print) -> str:
-    """resume 対応の単一ファイルダウンロード。"""
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    have = os.path.getsize(dest) if os.path.exists(dest) else 0
-    headers = {"User-Agent": ua}
-    if have:
-        headers["Range"] = f"bytes={have}-"
-    req = urllib.request.Request(url, headers=headers)
-    t0 = time.time()
-    with urllib.request.urlopen(req, timeout=120) as r:
-        if r.status == 416:  # already complete
-            log(f"[skip] {os.path.basename(dest)} already complete")
-            return dest
-        mode = "ab" if have and r.status == 206 else "wb"
-        if mode == "wb":
-            have = 0
-        total = r.headers.get("Content-Length")
-        total = int(total) + have if total else None
-        n = have
-        last_log = t0
-        with open(dest, "ab" if mode == "ab" else "wb") as f:
-            while True:
-                chunk = r.read(1 << 20)
-                if not chunk:
-                    break
-                f.write(chunk)
-                n += len(chunk)
-                now = time.time()
-                if now - last_log > 20:
-                    speed = (n - have) / (now - t0) / 1e6
-                    pct = f"{n / total * 100:.1f}%" if total else "?"
-                    log(f"  {os.path.basename(dest)}: {n/1e6:.0f}MB {pct} {speed:.1f}MB/s")
-                    last_log = now
-    log(f"[done] {os.path.basename(dest)} {n/1e6:.1f}MB in {time.time()-t0:.0f}s")
-    return dest
+def _get(url: str, start: int = 0):
+    headers = {"User-Agent": DEFAULT_UA}
+    if start:
+        headers["Range"] = f"bytes={start}-"
+    return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=120)
 
 
-def download_all(names, dump_dir: str, workers: int = 3, log=print):
-    """複数のダンプファイルを並列スレッドでダウンロードする(1 接続あたりの速度に制限があるため)。"""
-    os.makedirs(dump_dir, exist_ok=True)
-    errs = []
+def find_release(names, date: str | None = None,
+                 mirror: str | None = None) -> tuple[str, list[dict]]:
+    """(ダンプの日付, 取得するファイル)。date 省略時は、必要な全ファイルが揃った最新の日付。
 
-    def _one(key):
+    mirror は公式のミラー(jawiki/ までの URL)。大きさとハッシュは常に本家の記録で確かめる。
+    """
+    host = (mirror or DUMP_HOST).rstrip("/") + "/"
+    if date:
+        dates = [date.replace("-", "")]
+    else:
+        with _get(DUMP_HOST) as r:
+            dates = sorted(set(re.findall(r'href="(\d{8})/"', r.read().decode("utf-8"))),
+                           reverse=True)
+    for d in dates:
         try:
-            download_file(DUMP_BASE + FILES[key], os.path.join(dump_dir, FILES[key]), log=log)
-        except Exception as e:  # retry once from scratch on failure
-            log(f"[retry] {key}: {e}")
+            with _get(f"{DUMP_HOST}{d}/dumpstatus.json") as r:
+                jobs = json.load(r)["jobs"]
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            continue
+        need = [jobs.get(JOBS[k]) or {} for k in names]
+        if all(j.get("status") == "done" for j in need):
+            files = []
+            for k, j in zip(names, need):
+                files += [{"key": k, "name": f.replace(f"jawiki-{d}-", "jawiki-latest-", 1),
+                           "url": f"{host}{d}/{f}", "bytes": v["size"], "sha1": v["sha1"]}
+                          for f, v in j["files"].items() if "-index" not in f]
+            return d, files
+    raise RuntimeError(f"必要なファイルが揃ったダンプが見つかりません(調べた日付: {dates})")
+
+
+def _sha1(path: str) -> str:
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha1").hexdigest()
+
+
+def download_file(ent: dict, date: str, dump_dir: str, log=print) -> None:
+    """1 ファイルを取得して検証する。途中のファイル名に日付を入れ、別の日付の続きを継ぎ足さない。"""
+    dest = os.path.join(dump_dir, ent["name"])
+    part = f"{dest}.{date}.part"
+    t0 = last = time.time()
+    n = first = os.path.getsize(part) if os.path.exists(part) else 0
+    if n < ent["bytes"]:
+        with _get(ent["url"], n) as r:
+            if n and r.status != 206:   # 途中からの取得に応じなかった
+                n = first = 0
+            with open(part, "ab" if n else "wb") as f:
+                while chunk := r.read(1 << 20):
+                    f.write(chunk)
+                    n += len(chunk)
+                    if time.time() - last > 30:
+                        last = time.time()
+                        log(f"  {ent['name']}: {n / ent['bytes']:.0%} "
+                            f"{(n - first) / (last - t0) / 1e6:.1f}MB/s")
+    if os.path.getsize(part) != ent["bytes"] or _sha1(part) != ent["sha1"]:
+        os.remove(part)
+        raise RuntimeError(f"{ent['name']}: 大きさかハッシュが配布元の記録と一致しません")
+    os.replace(part, dest)
+    log(f"[done] {ent['name']} {n / 1e6:.0f}MB in {time.time() - t0:.0f}s")
+
+
+def download_all(names, dump_dir: str, workers: int = 3, date: str | None = None,
+                 mirror: str | None = None, log=print) -> str:
+    """同じ日付のダンプを並列に取得し、その日付を返す(配布元の上限は同時 3 接続)。
+
+    取得済みで日付も同じファイルは飛ばす。日付の違うファイルが混ざると記事の対応が
+    静かに崩れるため、一部のキーだけを別の日付へ替える指定はエラーにする。
+    """
+    os.makedirs(dump_dir, exist_ok=True)
+    path = os.path.join(dump_dir, RECORD)
+    rec = read_json(path) or {}
+    old = rec.get("files", {})
+    date, files = find_release(names, date, mirror)
+    if not rec:
+        rest = [k for k, f in FILES.items()
+                if k not in names and os.path.exists(os.path.join(dump_dir, f))]
+        if rest:
+            raise RuntimeError(
+                f"日付の記録({RECORD})が無いダンプがあり、同じ日付か確かめられません: "
+                f"{','.join(rest)}\n  全部を取り直す: --set download.files="
+                f"{','.join([*names, *rest])}")
+    log(f"ダンプ {date}: {len(files)} ファイル {sum(f['bytes'] for f in files) / 1e9:.2f}GB")
+    if rec and rec["date"] != date:
+        rest = sorted({f["key"] for f in old.values()} - set(names))
+        if rest:
+            raise RuntimeError(
+                f"取得済みのダンプ({rec['date']})と日付が違います。残るキー: {','.join(rest)}\n"
+                f"  同じ日付で足す: --set download.date={rec['date']}\n"
+                f"  全部を替える:   --set download.files={','.join([*names, *rest])}")
+        for name in old.keys() - {f["name"] for f in files}:   # 範囲の変わった分割ファイル
+            if os.path.exists(os.path.join(dump_dir, name)):
+                os.remove(os.path.join(dump_dir, name))
+        old = {}
+    done = dict(old)
+    todo = [f for f in files if f["name"] not in old
+            or not os.path.exists(os.path.join(dump_dir, f["name"]))]
+    lock = threading.Lock()
+
+    def one(ent):
+        for left in (2, 1, 0):
             try:
-                download_file(DUMP_BASE + FILES[key], os.path.join(dump_dir, FILES[key]), log=log)
-            except Exception as e2:
-                errs.append((key, e2))
+                download_file(ent, date, dump_dir, log)
+                break
+            except (OSError, RuntimeError) as e:
+                if not left:
+                    raise
+                log(f"[retry] {ent['name']}: {e}")
+                time.sleep(5)
+        with lock:
+            done[ent["name"]] = {k: ent[k] for k in ("key", "bytes", "sha1")}
+            write_json(path, {"date": date, "files": done})
 
-    keys = list(names)
-    threads = []
-    sem = threading.Semaphore(workers)
+    if todo and rec and rec["date"] != date:   # 途中で止まっても、古い日付のまま残さない
+        write_json(path, {"date": date, "files": {}})
+    with ThreadPoolExecutor(min(workers, 3)) as pool:
+        # 大きいものから始めると、最後に 1 本だけ残る時間が短い。
+        list(pool.map(one, sorted(todo, key=lambda f: -f["bytes"])))
+    return date
 
-    def _wrap(k):
-        with sem:
-            _one(k)
 
-    for k in keys:
-        t = threading.Thread(target=_wrap, args=(k,), daemon=True)
-        t.start()
-        threads.append(t)
-    for t in threads:
-        t.join()
-    if errs:
-        raise RuntimeError(f"download failures: {errs}")
+def dump_date(dump_dir: str) -> str | None:
+    """取得したダンプの日付(YYYY-MM-DD)。台帳が無ければ None。"""
+    d = (read_json(os.path.join(dump_dir, RECORD)) or {}).get("date")
+    return f"{d[:4]}-{d[4:6]}-{d[6:]}" if d else None
+
+
+def dump_files(dump_dir: str, key: str) -> list[str]:
+    """取得済みファイルのパス。記事の範囲順(名前の p<先頭>p<末尾>)。"""
+    if key in FILES:
+        path = os.path.join(dump_dir, FILES[key])
+        return [path] if os.path.exists(path) else []
+    rec = (read_json(os.path.join(dump_dir, RECORD)) or {}).get("files", {})
+    names = [n for n, f in rec.items() if f["key"] == key]
+    names.sort(key=lambda n: int(re.search(r"-p(\d+)p\d+", n).group(1)))
+    return [os.path.join(dump_dir, n) for n in names]
 
 
 def open_gz_counting(path: str):

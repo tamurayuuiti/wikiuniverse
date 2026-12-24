@@ -19,8 +19,8 @@
 ## 1. リポジトリの内容とデータ配置
 
 Git リポジトリ(または同期したワークスペース写し)を任意の場所に置く。**データ
-(ダンプ・中間生成物)はリポジトリに含まれない** — §3 で取得する(SQL 4 種 ~1.13GB、
-本文リンク用 XML 4.7GB、カテゴリ 176MB)。
+(ダンプ・中間生成物)はリポジトリに含まれない** — §3 で取得する(SQL 5 種 約 1.3GB、
+本文リンク用 XML 約 4.9GB)。
 
 ```
 wikiuniverse/
@@ -68,7 +68,7 @@ data/
 ├── layout/      # [成果] 座標 run 別ディレクトリ(命名 <YYYYMMDD>_<slug>、§6)
 │   └── <run>/   #   macro/galaxy/article_positions + layout_meta + preview + shards(キャッシュ)
 ├── atlas/       # [成果=配信] ビューア公開面(universe.json + stars.bin + index/)
-└── site/        # [中間] 静的サイト(README「静的サイト版」。約 345 MB、再生成可)
+└── site/        # [中間] 静的サイト(README「静的サイト版」。約 512 MB、再生成可)
 ```
 
 - パスを触る改修は `wu/paths.py` の `Dirs` クラスと成果物レジストリ
@@ -84,9 +84,9 @@ data/
 
 - **Python 3.10–3.13**(検証: 3.11.2 / 3.13.11)
 - 依存: `pip install -r requirements.txt`(ピン留め — バージョンは同ファイルが正)
-- **ディスク**: フルパイプラインで ~15GB 空き(dump 1.13GB + XML 4.7GB + edges 1.14GB +
+- **ディスク**: フルパイプラインで ~15GB 空き(SQL ダンプ 1.3GB + XML 4.9GB + edges 1.14GB +
   本文 edges 0.6GB + parsed/community/final/layout/atlas 0.7GB)
-- **RAM**: 16GB でサブセット実験まで / **32GB 推奨**(全グラフ Leiden 用、実測 RSS 7–9GB)
+- **RAM**: 16GB でサブセット実験まで / **32GB 推奨**(全グラフ Leiden 用。実測の最大は `detect` の 8.5GB)
 - **OS**: Windows/macOS/Linux いずれも可。コードはクロスプラットフォーム(メモリ返却最適化
   `malloc_trim` は Linux 専用だが不在時は自動無効化)。Windows でメモリが気になる場合は WSL2 推奨。
 - ビューアのビルドに Node.js 22.18 以降(npm)。配信は `python -m wu serve`(追加の依存なし)。
@@ -108,48 +108,35 @@ python tests/test_catalog.py      # カタログ→レイアウト→タイル�
 
 ## 3. データセットの取得
 
-ダンプは大容量のため転送ではなく **Wikimedia 公式から直接取得する**(PROVENANCE.json と
-同一ファイル)。家庭回線なら SQL 4 種で数分の規模。
-
-### 方法 A: 同梱ダウンローダ(resume・並列対応、推奨)
+ダンプは大容量のため転送ではなく **Wikimedia 公式から直接取得する**(約 6.3GB)。
 
 ```bash
 cd wikiuniverse
-python -m wu --base data run download   # 既定4種(追加: --set download.files=…)
-# → data/dump/ に 4 ファイル(~1.13GB)。中断しても再実行で続きから取得。
+python -m wu run download
 ```
 
-### 方法 B: 手動(ブラウザ/wget/curl)
-
-`https://dumps.wikimedia.org/jawiki/latest/` から次の 4 ファイルを `data/dump/` へ:
-
-| ファイル | サイズ(2026-09-02 版) |
-|---|---|
-| jawiki-latest-page.sql.gz | 171,061,922 B |
-| jawiki-latest-redirect.sql.gz | 14,125,619 B |
-| jawiki-latest-linktarget.sql.gz | 140,849,240 B |
-| jawiki-latest-pagelinks.sql.gz | 800,089,153 B |
-
-### 追加ファイル(本文リンク・カテゴリ工程用)
-
-| ファイル | サイズ | 使う工程 |
-|---|---|---|
-| jawiki-latest-pages-articles.xml.bz2 | ~4.7GB | `body-edges`(本文リンクグラフ) |
-| jawiki-latest-categorylinks.sql.gz | ~176MB | `categories`(カテゴリ純度・銀河命名) |
-
-いずれも `download --files pages-articles` / `--files categorylinks` で取得できる。
-
-### 完全性検証(任意だが推奨)
-
-`PROVENANCE.json` に基準ダンプ(SQL 4 ファイル)の SHA-256 を記録してある。
+- 必要なファイルがすべて揃っている最新の日付を選び、全ファイルを同じ日付で揃える。日付は
+  `data/dump/dump.json` に記録し、以後の工程(画面の出典の表示まで)が使う。
+  日付を選ぶなら `--set download.date=20261201`。
+- 大きさと SHA-1 を配布元の記録と照合する。中断しても再実行で続きから取得する。
+- 本家は 1 接続あたりが遅い(実測 0.5〜0.7MB/s、同時 3 接続まで)。
+  [公式のミラー](https://dumps.wikimedia.org/mirrors.html)から取るなら(照合は本家の記録で行う):
 
 ```bash
-sha256sum data/dump/*.gz   # Windows: certutil -hashfile <file> SHA256
+python -m wu run download --set download.mirror=https://mirror.accum.se/mirror/wikimedia.org/dumps/jawiki/
 ```
 
-- **一致** → §4 の検証値が完全一致するはず。
-- **不一致(latest が更新されていた場合)** → それでも問題ない。`parse` の `--dump-date` を
-  新しい日付にし、§4 の検証値が数%程度ずれることを許容する(構造結論は変わらない)。
+| キー(`--set download.files=…`) | サイズ(2026-12-01 版) | 使う工程 |
+|---|---|---|
+| page / redirect / linktarget | 174 / 14 / 143 MB | `parse` |
+| pagelinks | 809 MB | `edges`(銀河の検出) |
+| categorylinks | 179 MB | `categories`(カテゴリ純度・銀河の命名) |
+| articles | 4.93 GB(7 分割) | `body_edges`(本文リンク = 関連記事・航路) |
+
+`articles` は multistream 版(短い bz2 をつないだもの)で、途中から並列に読める。1 本ものの
+`pages-articles` も `--set body_edges.source=pages-articles` で使えるが、並列にならない。
+
+`PROVENANCE.json` は §4 の検証値の元にした基準ダンプ(2026-09-02 版)の SHA-256。
 
 ## 4. グラフ構築と検証(初回実行)
 
@@ -157,7 +144,7 @@ sha256sum data/dump/*.gz   # Windows: certutil -hashfile <file> SHA256
 cd wikiuniverse
 
 # (1) ページ/リダイレクト/linktarget 解析 → data/parsed/(合計 ~1分)
-python -m wu --base data run parse --set parse.dump_date=2026-09-02
+python -m wu --base data run parse
 
 # (2) pagelinks 全行ストリーム解析 → data/graph/edges_ns0.bin(~2-5分)
 python -m wu --base data run edges
@@ -211,23 +198,21 @@ Leiden には乱択性があるため **membership の完全一致は保証さ�
 
 ```bash
 # 1) コミュニティ検出(マクロ → 銀河の 2 段階)+ 純度 + 銀河カタログ
-python -m wu run dedup detect subdivide metrics cluster export purity catalog --base data
+python -m wu run dedup detect subdivide metrics cluster export categories purity
+python -m wu run metrics --set metrics.tag=res1      # 銀河団の代表記事(名前の既定)
+python -m wu run catalog
 #   tag 等の正準値はステージ定義の既定(res1 → res1_sub・max_galaxy 10000・
 #   purity v2・catalog topK)。変える場合は --set subdivide.max_galaxy=… 等で
 
 # 2) 本文リンク(ビューアの関連記事・航路に使う。無ければ pagelinks で代替され質が落ちる)
-python -m wu run body_edges --base data
+python -m wu run body_edges
 #   (任意) 剪定腕: python -m wu run prune --set …
 
-# 3) 銀河団ラベルのキュレーション: 正典コピー(リポジトリ追跡下)は
-#    results/macro_label_overrides.json。data/final/ へコピーすると出版時に
-#    適用される。編集し直す場合はテンプレ出力 → label 編集 → data/final/ に保存 →
-#    変更を正典コピーにも反映(両方まとめてコミット)
-cp results/macro_label_overrides.json data/final/macro_label_overrides.json
-python -m wu run audit_names --base data --set audit_names.dump_macro_labels=true
+# 3) 銀河団の名前と分野: configs/macros.json(目印の記事で結びつくので、分割をやり直しても
+#    引き継がれる)。新しい銀河団は 4) の publish のログに出るので、足して publish し直す。
 
 # 4) 座標 run の生成(マクロ+銀河 → 銀河内記事 → 出版)を新 run 名で
-python -m wu run layout_global layout_local publish --base data --run <RUN>
+python -m wu run layout_global layout_local publish --run <RUN>
 #   layout_local は並列ランチャ経由(事前計算 local_prep は初回のみ数分・全 run 共用、
 #   LPT 分割の並列ジョブ → 走査なしマージ)。フルランの目安 ~5分(jobs=CPU 数)
 
@@ -240,6 +225,25 @@ cd viewer && npm run build:site && cd ..
 python -m wu run site
 python -m wu serve --site         # 手元での確認
 ```
+
+### 新しいダンプで作り直す
+
+いまの `data/` を残したまま `data/next/` に作り、確かめてから入れ替える:
+
+```bash
+python -m wu --base data/next run download
+python -m wu --base data/next run parse edges categories stats body_edges dedup
+python -m wu --base data/next run detect --set detect.start=data   # 前回の分け方から始める
+python -m wu --base data/next run subdivide metrics cluster export purity
+python -m wu --base data/next run metrics --set metrics.tag=res1
+python -m wu --base data/next run catalog layout_global layout_local publish site --run <新RUN>
+```
+
+- `detect.start` は、前回からある記事を前回の銀河団に置いた状態から検出を始める。顔ぶれが保たれ、
+  名前・分野・色が引き継がれる。実測(2026-09-02 版 → 2026-12-01 版): 記事の 99.2% が同じ銀河団に
+  残り、モジュラリティは白紙からの 0.6332 に対して 0.6416、時間は 203 秒に対して 90 秒。
+- 前回の生成物のうち使うのは `parsed/article_ids.npy` と `community/full/membership_res1.npy` だけ。
+- 入れ替えるときは `wu serve` を止める(稼働中は索引を開いたままのため)。
 
 ### run の命名と採用
 
@@ -273,6 +277,6 @@ python -m wu serve --site         # 手元での確認
 | Windows で RSS が高止まり | `malloc_trim` 不在のため。WSL2 なら Linux と同挙動 |
 | 数値が検証値と微妙に違う | ダンプが更新されている可能性(§3 の SHA-256 確認) |
 | ビューアがデータを取得できない | `python -m wu serve` が起動しているか(`npm run dev` の転送先でもある)。`data/atlas/` が無ければ `python -m wu run publish`。整合の確認は `python -m wu run audit_atlas` |
-| 銀河名が「〜のスタブ」等のまま | 保守サフィックスは語幹正規化済み(`wu/community/catalog.py` の `_stem_name`)。`python -m wu run audit_names --base data` で再計測し、残存パターンがあれば `MAINT_SUFFIX_RE` か `NAME_BLACKLIST` に追加 → `python -m wu run catalog publish` 再実行(再 Leiden/再レイアウト不要) |
-| 銀河団ラベルが「ISBN」「地理座標系」等ハブ記事名になる | 既定導出(rep_titles 先頭 16 文字)の限界。リポジトリ同梱のキュレーション表(正典)`results/macro_label_overrides.json` を `data/final/` へコピー → `python -m wu run publish` 再実行(§6 の 3b)。編集し直す場合: `python -m wu run audit_names --base data --set audit_names.dump_macro_labels=true` → `final/macro_label_overrides.template.json` の label を編集 → `final/macro_label_overrides.json` として保存(正典コピーへの反映も忘れずに) |
-| 銀河団が平坦(円盤状)に見える / `layout_meta.json` の `galaxy_spill_count > 0` | `python -m wu run audit_layout --base data --run <RUN>` で計測する(読み取り専用・再計算なし): ①spill 一覧(超過順、r/Rm・マクロ規模・銀河名などの文脈列付き)②マクロ毎の平坦度 + 重心配置率(medium + 孤立銀河の成員比)③両者の相関(円盤化 = 重心配置銀河の境界付近への集中という仮説の定量検証)。`layout_meta.json` の quality 数値と突合し、不一致は警告する |
+| 銀河名が「〜のスタブ」等のまま | 保守サフィックスは語幹正規化済み(`wu/community/catalog.py` の `_stem_name`)。`python -m wu run audit_names` で再計測し、残存パターンがあれば `MAINT_SUFFIX_RE` か `NAME_BLACKLIST` に追加 → `python -m wu run catalog publish` 再実行(再 Leiden/再レイアウト不要) |
+| 銀河団ラベルが「ISBN」「地理座標系」等ハブ記事名になる | 既定導出(rep_titles 先頭 16 文字)の限界。`configs/macros.json` に名前・分野・目印の記事を足し、`python -m wu run publish` で反映する |
+| 銀河団が平坦(円盤状)に見える / `layout_meta.json` の `galaxy_spill_count > 0` | `python -m wu run audit_layout --run <RUN>` で計測する(読み取り専用・再計算なし): ①spill 一覧(超過順、r/Rm・マクロ規模・銀河名などの文脈列付き)②マクロ毎の平坦度 + 重心配置率(medium + 孤立銀河の成員比)③両者の相関(円盤化 = 重心配置銀河の境界付近への集中という仮説の定量検証)。`layout_meta.json` の quality 数値と突合し、不一致は警告する |

@@ -13,6 +13,7 @@ real dumps) exercising:
 """
 import bz2
 import os
+import re
 import sys
 
 import numpy as np
@@ -53,6 +54,11 @@ XML = """<mediawiki xmlns="http://www.mediawiki.org/xml/export-0.11/" version="0
 """
 
 
+def split_pages(raw: bytes):
+    """1 度に全部読んだときのページの列(分割読みの照合の相手)。"""
+    return [(m.group(0), m.start()) for m in re.finditer(rb"<page>.*?</page>", raw, re.S)]
+
+
 def main():
     if os.path.exists(BASE):
         import shutil
@@ -63,7 +69,7 @@ def main():
     from wu.dumpio import FILES
     from wu.sqlparse import (build_linktarget_artifacts, build_page_artifacts,
                              build_redirect_artifacts)
-    from wu.xmlparse import build_body_edges, normalize_target, _prefix_skipped
+    from wu.xmlparse import build_body_edges, iter_pages, normalize_target, _prefix_skipped
 
     # --- unit checks
     assert normalize_target("lower case".encode()) == b"Lower_case"
@@ -85,8 +91,8 @@ def main():
         f.write(XML.encode("utf-8"))
 
     out_bin = os.path.join(dirs.graph, "edges_body_directed.bin")
-    ck = os.path.join(dirs.graph, "body_checkpoint.json")
-    c = build_body_edges(xml_path, dirs.parsed, out_bin, ck, flush_every=2, log_every=0)
+    ck = os.path.join(dirs.graph, "body_meta.json")
+    c = build_body_edges([xml_path], dirs.parsed, out_bin, ck)
 
     # --- counter assertions
     assert c["pages_seen"] == 5, c
@@ -107,12 +113,41 @@ def main():
 
     # --- strip_refs variant: ref link (記事_06) must disappear
     out_bin2 = os.path.join(dirs.graph, "edges_body_noref.bin")
-    ck2 = os.path.join(dirs.graph, "body_checkpoint2.json")
-    c2 = build_body_edges(xml_path, dirs.parsed, out_bin2, ck2,
-                          flush_every=2, log_every=0, strip_refs=True)
+    ck2 = os.path.join(dirs.graph, "body_meta2.json")
+    c2 = build_body_edges([xml_path], dirs.parsed, out_bin2, ck2, strip_refs=True)
     assert c2["edges_kept"] == 5, c2
     E2 = np.fromfile(out_bin2, dtype=np.int32).reshape(-1, 2)
     assert (1000, 1006) not in sorted(map(tuple, E2.tolist()))
+
+    # --- 分割読み: 短い bz2 をどこで切ってつないでも、担当の範囲がどうでも同じ結果になる
+    raw = XML.encode("utf-8")
+    pages = [p for p, _ in split_pages(raw)]
+    for size in (3, 7, 50, 400):                    # 印「<page>」の途中でも切れる
+        parts = [bz2.compress(raw[i:i + size]) for i in range(0, len(raw), size)]
+        with open(xml_path, "wb") as f:
+            f.write(b"".join(parts))
+        total = os.path.getsize(xml_path)
+        for span in (17, 100, 1000, total):
+            got = [p for a in range(0, total, span)
+                   for p in iter_pages(xml_path, a, min(a + span, total))]
+            assert got == pages, (size, span, len(got), len(pages))
+    half = raw.index(b"<page>", raw.index(b"</page>"))   # 2 ファイルに分かれたダンプ
+    two = [os.path.join(BASE, "dump", f"part{k}.xml.bz2") for k in (1, 2)]
+    for path, body in zip(two, (raw[:half], raw[half:])):
+        with open(path, "wb") as f:
+            f.write(b"".join(bz2.compress(body[i:i + 300]) for i in range(0, len(body), 300)))
+    out_bin3 = os.path.join(dirs.graph, "edges_body_parts.bin")
+    c3 = build_body_edges(two, dirs.parsed, out_bin3, ck2, jobs=2, span=200)
+    assert c3 == c, (c3, c)
+    assert open(out_bin3, "rb").read() == open(out_bin, "rb").read()
+    cut_path = os.path.join(BASE, "dump", "cut.xml.bz2")   # 途中で切れたファイルは黙って通さない
+    with open(cut_path, "wb") as f:
+        f.write(open(xml_path, "rb").read()[:-20])
+    try:
+        list(iter_pages(cut_path, 0, os.path.getsize(cut_path)))
+        raise AssertionError("切れたファイルを検出していない")
+    except EOFError:
+        pass
 
     print("\n*** BODY-LINKS TEST PASSED ***")
     print({k: c[k] for k in ("articles", "links_found", "edges_kept",
