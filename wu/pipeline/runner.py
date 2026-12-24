@@ -119,7 +119,8 @@ def plan(stages, dirs, cfg, shared: dict, force: bool = False) -> list[dict]:
         if status != "missing-input":
             satisfied.update(outs.values())
         entries.append({"stage": st, "params": params, "shared_used": p_all,
-                        "missing": missing, "outputs": outs, "status": status})
+                        "missing": missing, "outputs": outs, "status": status,
+                        "force": force})
     return entries
 
 
@@ -164,7 +165,7 @@ def execute(entries, dirs, cfg, shared: dict, label: str,
             continue
         print(f"[wu] {st.name}: 実行 - {st.title}", flush=True)
         ctx = Ctx(dirs=dirs, params=e["params"], shared=e["shared_used"],
-                  force=False)
+                  force=e["force"])
         t0 = time.time()
         try:
             st.run(ctx)

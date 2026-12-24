@@ -13,7 +13,7 @@
 #   する(SystemExit を上げない = ランナーが failed として台帳に記録できる)。
 # - parse の出力は 6 成果物(articles/article_ids/article_hashes/ns0_hashes/
 #   rd_map/meta)。skip 判定は宣言 outputs の存在で行うため、途中失敗後は
-#   --force で再実行する(チェックポイント resume は build_edges 側が担う)。
+#   --force で再実行する(edges も、チェックポイントを使わず最初から作り直す)。
 
 from __future__ import annotations
 
@@ -103,7 +103,7 @@ def run_edges(ctx) -> None:
     dirs.ensure(dirs.graph)
     build_edges(dirs.dump_file(FILES["pagelinks"]), dirs.parsed,
                 dirs.edges_bin, dirs.edges_ckpt,
-                chunk_bytes=ctx.params["chunk_bytes"])
+                chunk_bytes=ctx.params["chunk_bytes"], force=ctx.force)
 
 
 @stage(

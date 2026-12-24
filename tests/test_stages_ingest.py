@@ -23,6 +23,7 @@ import numpy as np  # noqa: E402
 from fixture import BASE, build_fixtures  # noqa: E402
 
 import wu.stages  # noqa: E402,F401  (ステージ登録)
+from wu.dumpio import FILES, read_json, write_json  # noqa: E402
 from wu.paths import Dirs  # noqa: E402
 from wu.pipeline import artifacts, config as pcfg, runner  # noqa: E402
 from wu.pipeline.stage import get  # noqa: E402
@@ -113,6 +114,71 @@ def check_download():
         srv.server_close()
 
 
+def check_edges_rebuild(dirs, shared):
+    """edges: --force は最初から作り直す。force なしは、完了なら何もせず、途中なら続きから。"""
+    from wu import buildedges as be
+    with open(dirs.edges_bin, "rb") as f:
+        good = f.read()
+    args = (dirs.dump_file(FILES["pagelinks"]), dirs.parsed, dirs.edges_bin,
+            dirs.edges_ckpt)
+
+    def content():
+        with open(dirs.edges_bin, "rb") as f:
+            return f.read()
+
+    def put(data, ckpt):
+        with open(dirs.edges_bin, "wb") as f:
+            f.write(data)
+        write_json(dirs.edges_ckpt, ckpt)
+
+    def force_run(label):
+        ent = runner.plan([get("edges")], dirs, pcfg.EMPTY, shared, force=True)
+        assert runner.execute(ent, dirs, pcfg.EMPTY, shared, label) == 0
+        assert read_json(dirs.edges_ckpt)["state"] == "done"
+
+    # 途中のチェックポイントを集める(塊ごとに書かせる)
+    done, saved = read_json(dirs.edges_ckpt), []
+    assert done["state"] == "done", done
+    os.remove(dirs.edges_ckpt)
+    write, be.write_json = be.write_json, lambda _p, o: saved.append(json.loads(json.dumps(o)))
+    try:
+        be.build_edges(*args, chunk_bytes=200, log_every=-1.0)
+    finally:
+        be.write_json = write
+    assert content() == good
+    mid = [c for c in saved if c["state"] == "running" and 0 < c["counters"]["kept"] < 64][1]
+    kept = mid["counters"]["kept"] * 8
+
+    old = b"\x07" * 80                              # 前の入力から作った古い中身
+    put(old, done)
+    be.build_edges(*args)
+    assert content() == old, "完了済みは、force なしでは作り直さない"
+    force_run("edges-force-done")
+    assert content() == good, "--force で作り直されていない"
+
+    put(good[:kept] + b"\x07" * 24, mid)
+    assert be.build_edges(*args) == done["counters"]
+    assert content() == good, "途中からの再開で中身が変わった"
+    put(b"\x07" * kept, mid)                        # 続きから進むと、古い先頭が残る
+    be.build_edges(*args)
+    assert content() == b"\x07" * kept + good[kept:], "force なしは続きから進む"
+    put(b"\x07" * kept, mid)
+    force_run("edges-force-running")
+    assert content() == good, "--force は途中の続きを使わない"
+
+    # 作り直しの途中で止まったとき、前回の「完了」の記録が残らない
+    put(good, done)
+    parse, be._parse_rows = be._parse_rows, lambda _c: 1 / 0
+    try:
+        ent = runner.plan([get("edges")], dirs, pcfg.EMPTY, shared, force=True)
+        assert runner.execute(ent, dirs, pcfg.EMPTY, shared, "edges-force-stop") == 1
+    finally:
+        be._parse_rows = parse
+    assert not os.path.exists(dirs.edges_ckpt), "壊れた中身が完了扱いになる"
+    force_run("edges-force-again")
+    assert content() == good
+
+
 def main():
     check_download()
     if os.path.exists(BASE):
@@ -152,6 +218,8 @@ def main():
     # download はダンプ fixture が揃っているので skip(= 手動取得済みの尊重)
     ent_d = runner.plan([get("download")], dirs, pcfg.EMPTY, shared)
     assert ent_d[0]["status"] == "skip", ent_d[0]["status"]
+
+    check_edges_rebuild(dirs, shared)
 
     # ---- 3) パラメータ流通: --set 相当で parse.dump_date を上書きして再実行
     cfg = pcfg.apply_overrides(pcfg.EMPTY, ["parse.dump_date=2099-01-01"])

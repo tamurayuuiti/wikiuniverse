@@ -149,8 +149,14 @@ def main(a):
             print(f"[parallel] spawned {os.path.basename(p)} ({nb} galaxies, "
                   f"log={os.path.basename(log_path)})")
         last_print = 0.0
-        while any(pr.poll() is None for _, _, _, pr, _ in procs):
+        ends = [None] * len(procs)      # 終了を検知した時刻(監視の間隔 = 2 秒の粗さ)
+        while True:
             now = time.time()
+            for i, (_, _, _, pr, _) in enumerate(procs):
+                if ends[i] is None and pr.poll() is not None:
+                    ends[i] = now
+            if None not in ends:
+                break
             if now - last_print >= 10.0:
                 last_print = now
                 d_tot = all_tot = 0
@@ -172,10 +178,10 @@ def main(a):
             time.sleep(2.0)
         walls = []
         fails = 0
-        for p, nb, ts, proc, lf in procs:
+        for (p, nb, ts, proc, lf), end in zip(procs, ends):
             proc.communicate()
             lf.close()
-            walls.append(round(time.time() - ts, 1))
+            walls.append(round(end - ts, 1))
             if proc.returncode != 0:
                 fails += 1
                 stem = p[:-len(".gids.txt")] if p.endswith(".gids.txt") else p
