@@ -50,6 +50,9 @@ const REST = 125
 const LOOK = 200
 /** 開始前のゆっくりした回転の速さ(ラジアン毎秒)。 */
 const DRIFT = 0.018
+/** 導入の下準備をする時刻(秒)と、そのときの濃さ(画面の色は変わらない)。 */
+const REHEARSE_AT = 1.5
+const UNSEEN = 0.002
 /** 年や日付の記事は、どこでも上位に来て名札を占めるので出さない(指せば出る)。 */
 const DATE = /^(紀元前)?\d+(年|月|世紀)/
 
@@ -84,6 +87,7 @@ export class Engine {
   private readonly abort = new AbortController()
   private readonly calm = matchMedia('(prefers-reduced-motion: reduce)').matches
   private readonly fieldColor: string[]
+  private rehearsed = false
   private linkOf: Article | Stop | null = null
   private linkGain = 0
   private sky: Constellation | null = null
@@ -638,12 +642,33 @@ export class Engine {
     }
     this.drawHover(s)
     if (this.labels.paint(ctx, labels, dt, this.boxes)) this.ink = true
+    if (!this.rehearsed && !s.started && this.time > REHEARSE_AT) this.rehearse()
+  }
+
+  /**
+   * 星座と航路の線や光を、見えない濃さで 1 度だけ描く。初めての描き方には GPU 側の準備が要り、
+   * 記事へ飛ぶ途中で行うと数コマ止まる。
+   */
+  private rehearse(): void {
+    this.rehearsed = true
+    const { ctx } = this
+    const [x, y] = [this.w / 2, this.h / 2]
+    for (const width of [0.9, 1.5]) line(ctx, { x, y }, { x: x + 90, y: y + 60 }, INK, UNSEEN, width, 9)
+    ring(ctx, x, y, 15, INK, UNSEEN)
+    spark(ctx, x, y, 7.5, '#ffe7b0', UNSEEN)
+    for (const dashed of [false, true]) this.arc([0, 0, 0], [200, 0, 0], INK, UNSEEN, 1.7, 0, 1, dashed)
+    // 実リンクの線は、次に星を描くときに消される描画先へ描く。
+    if (this.linkOf) return
+    this.glow.begin()
+    this.links.set(new Float32Array(6), new Float32Array(6))
+    this.links.draw(this.camera, 0)
+    this.links.count = 0
   }
 
   /** 画面の道具が占める領域(地図の文字を下に潜らせない)。 */
   private occupied(): number[][] {
     const o = this.root.getBoundingClientRect()
-    return [...document.querySelectorAll('.panel, .entry, .legend, .tools, .trail, .caption, .welcome h1')].map(e => {
+    return [...(this.root.parentElement ?? document).querySelectorAll('.panel, .entry, .legend, .tools, .trail, .caption, .welcome h1')].map(e => {
       const r = e.getBoundingClientRect()
       return [r.left - o.left, r.top - o.top, r.right - o.left, r.bottom - o.top]
     })

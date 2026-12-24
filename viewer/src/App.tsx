@@ -10,6 +10,7 @@ import { followUrl, toggleBare } from '@/state/voyage'
 import { Entry, Welcome } from '@/ui/Entry'
 import { Dock, Legend, Tip } from '@/ui/Hud'
 import { Panel } from '@/ui/Panel'
+import { rehearse } from '@/ui/rehearse'
 import { Caption } from '@/ui/Route'
 
 const load = import.meta.env.MODE === 'site' ? loadSite : loadAtlas
@@ -36,6 +37,7 @@ export default function App() {
         useStore.setState({ atlas: a })
         window.addEventListener('popstate', onUrl)
         if (location.hash.length > 1) onUrl()
+        else rehearse(() => useStore.getState().started)
       })
       .catch((e: unknown) => {
         if (live) useStore.setState({ fatal: e instanceof Error ? e.message : String(e) })
