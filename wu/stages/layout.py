@@ -77,7 +77,7 @@ def run_layout_global(ctx) -> None:
         Param("fr_mode", str, "ml", "銀河内 FR(ml=マルチレベル初期化 / flat=平坦アニール)",
               choices=("ml", "flat")),
         Param("ml_threshold", int, 2000, "マルチレベル初期化を適用する銀河サイズ以上"),
-        Param("ml_niter", int, 100, "マルチレベル後の refine 反復数"),
+        Param("ml_niter", int, 60, "マルチレベル後の refine 反復数"),
         Param("anchor_mode", str, "sector",
               "アンカーバネ(sector=優勢隣接銀河方向 / sum=総和単位ベクトル=比較腕)",
               choices=("sector", "sum")),

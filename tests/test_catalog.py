@@ -576,8 +576,8 @@ def main():
     #      (star 196 + 4 isolated outliers = the real-galaxy situation: a few
     #      weakly-linked articles must not set the scale for the whole cloud)
     star = [(0, i) for i in range(1, 196)]
-    c_p = ll._fr_unit(200, star, 3, 5, fr_mode="flat", fr_norm="p98")
-    c_m = ll._fr_unit(200, star, 3, 5, fr_mode="flat", fr_norm="max")
+    c_p = ll._fr_unit(200, star, 5, fr_mode="flat", fr_norm="p98")
+    c_m = ll._fr_unit(200, star, 5, fr_mode="flat", fr_norm="max")
     rp = _np.linalg.norm(c_p, axis=1)
     rm = _np.linalg.norm(c_m, axis=1)
     assert rp.max() <= 1.0 + 1e-9, rp.max()
@@ -747,9 +747,9 @@ def main():
     import igraph as _ig
     g1200 = _ig.Graph.Barabasi(1200, m=15, directed=False)
     e1200 = [e.tuple for e in g1200.es]
-    c_ml1 = ll._fr_unit(1200, e1200, 3, 7, fr_mode="ml", ml_threshold=300)
-    c_ml2 = ll._fr_unit(1200, e1200, 3, 7, fr_mode="ml", ml_threshold=300)
-    c_fl = ll._fr_unit(1200, e1200, 3, 7, fr_mode="flat")
+    c_ml1 = ll._fr_unit(1200, e1200, 7, fr_mode="ml", ml_threshold=300)
+    c_ml2 = ll._fr_unit(1200, e1200, 7, fr_mode="ml", ml_threshold=300)
+    c_fl = ll._fr_unit(1200, e1200, 7, fr_mode="flat")
     assert _np.array_equal(c_ml1, c_ml2), "multilevel FR not deterministic"
     for c in (c_ml1, c_fl):
         assert _np.isfinite(c).all()
@@ -761,11 +761,11 @@ def main():
     assert 0.0 < q_fl["adj_recall"] <= 1.0, q_fl
     # chain graph: spatial nearest neighbours must recover graph neighbours
     chain = [(i, i + 1) for i in range(59)]
-    c_ch = ll._fr_unit(60, chain, 3, 1, fr_mode="flat")
+    c_ch = ll._fr_unit(60, chain, 1, fr_mode="flat")
     q_ch = ll.galaxy_layout_quality(c_ch, chain)
     assert q_ch and q_ch["adj_recall"] > 0.9, q_ch
     # gating: below --ml-threshold the default (ml) and flat arms must agree
-    # EXACTLY (legacy path untouched = small galaxies never move)
+    # EXACTLY (both start from random coordinates)
     run_wu("--base", BASE, "run", "layout_global", "--galaxy-tag", "res1_s",
            "--run", "r_b3a")
     run_wu("--base", BASE, "run", "layout_global", "--galaxy-tag", "res1_s",

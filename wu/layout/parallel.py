@@ -2,7 +2,7 @@
 #
 # 責務:
 # - layout_local を全銀河に対して N 並列の subprocess で実行する:
-#   事前計算(local_prep)を 1 回 → 実測コスト(n^1.93 近似)の LPT ビンパッキングで
+#   事前計算(local_prep)を 1 回 → 実測コスト(n^0.7 近似)の LPT ビンパッキングで
 #   ストラグラを解消するジョブ分割 → 進捗集約表示 → テレメトリ集約
 #   (parallel_meta.json)→ 走査なしマージ(layout_local --merge-only)。
 #
@@ -19,7 +19,7 @@ run 非依存の共有事前計算:
   1. 共有 prep 成果物(銀河内エッジ + 記事ごとの隣接銀河)はジョブ spawn 前に
      ここで1回だけ構築する(ジョブはメモリマップするだけ)。run に依存する
      アンカーも同じく1回だけ作って共有する、
-  2. 銀河のジョブ割当は、実測 FR コストモデル cost ~ n_articles^1.93 に対する
+  2. 銀河のジョブ割当は、実測 FR コストモデル cost ~ n_articles^0.7 に対する
      貪欲 LPT ビンパッキング(id 数の等分割ではない)。全体所要時間を決めて
      しまうストラグラを解消する、
   3. jobs の既定 = マシンの CPU 数、
@@ -46,7 +46,7 @@ from ..dumpio import read_json, write_json  # noqa: E402
 from ..paths import ACTIVE_LAYOUT_RUN, Dirs  # noqa: E402
 from .layout_local import share_anchors  # noqa: E402
 
-COST_EXP = 1.93  # measured FR scaling: t ~ c * n^1.93
+COST_EXP = 0.7  # 銀河 1 つの計算時間の実測: 記事数の約 0.7 乗
 
 
 def main(a):

@@ -103,6 +103,7 @@ wikiuniverse/
 │   │   ├── macro_affinity.py # 銀河団の配置(規模補正した親和度)
 │   │   ├── layout_global.py # マクロ+銀河の 3D 配置(spill 構造保証・cone 散布)
 │   │   ├── layout_local.py # 銀河内記事座標(モジュール CLI = バッチ/job-spec/preview)
+│   │   ├── force.py       #   その力の計算(FR 3D。近くは 1 組ずつ、遠くは組の重心で)
 │   │   ├── parallel.py    #   並列ランチャ(LPT 分割・テレメトリ・走査なしマージ)
 │   │   └── recompose.py   #   記事座標の run 間再構成
 │   ├── audit/             # 読み取り専用監査(再計算なし・書き込みなし)
@@ -116,7 +117,7 @@ wikiuniverse/
 │   │   ├── report.py      #   プロット(matplotlib)+ Markdown レポート
 │   │   └── compare_body_vs_pagelinks.py # 本文次数 vs pagelinks 次数の対比較
 │   └── cli.py             # python -m wu <sub>(serve/stages/plan/run + subset-id/subset-bfs/analyze)
-├── tests/                 # スクリプト式テスト 12 本(ネットワーク不要。synth_data/ は
+├── tests/                 # スクリプト式テスト 13 本(ネットワーク不要。synth_data/ は
 │                          #   実行時再生成。役割分担は各ファイルの docstring 参照)
 │   ├── fixture.py               # 共有 fixture ビルダー(60 記事の偽ダンプ)
 │   ├── test_pipeline_core.py    # 基盤(レジストリ/設定/runner/manifest/fail-fast)
@@ -125,6 +126,7 @@ wikiuniverse/
 │   ├── test_stage_rexpo.py      # 半径則の実験腕(--r-expo: 0.5=従来ビット同一 / 1/3)
 │   ├── test_catalog.py          # 統合スイート(全チェーン + レイアウト/ローカル/並列/
 │   │                            #   監査/リンク往復/cp932 の単体節)
+│   ├── test_force.py            # 銀河の中の力の計算(総当たりとの突き合わせ)
 │   ├── test_atlas.py            # 公開面(出版・検索・関連・航路・HTTP・銀河団の配置)
 │   ├── test_site.py             # 静的サイト(書き出しと、ブラウザ側の読み手との照合)
 │   └── test_synthetic / test_paths / test_bodylinks / test_catlinks / test_subdivide
@@ -206,7 +208,7 @@ python -m wu run dedup
 # 2) 検出: igraph ネイティブ Leiden(約 4 分、RAM ピーク 8.5GB)
 #    複数 resolution は 1 回の起動でまとめて実行(グラフ構築を共有)
 python -m wu run detect --set detect.resolutions=0.5,1.0,2.0
-#    データを新しくするときは、前回の生成物の分け方から始める(約 2 分)。白紙から始めると
+#    データを新しくするときは、前回の生成物の分け方から始める(約 1 分半)。白紙から始めると
 #    毎回違う分かれ方になり、良くない分かれ方に落ちることもある(→ LOCAL_SETUP.md §6)
 python -m wu --base data/next run detect --set detect.start=data
 
@@ -395,7 +397,7 @@ python -m wu run layout_local --run <RUN>   # 推奨: 全銀河を並列
 #   生成。無い場合はどちらの経路も再実行コマンドを示して即終了 = fail-fast)。
 #   **新しい run 名を使う際は必ず layout_global を先に実行する**
 #   腕パラメータ(--set layout_local.fr_mode=flat / ml_threshold / ml_niter)は全ジョブへ
-#   パススルーされる。jobs 既定 = CPU 数。prep を1回実行してから LPT(コスト ~ n^1.93 実測)で
+#   パススルーされる。jobs 既定 = CPU 数。prep を1回実行してから LPT(コスト ~ n^0.7 実測)で
 #   銀河をジョブへビンパッキング(ストラグラ解消)、終了後 --merge-only で走査なしマージ。
 #   ジョブ割当は <run>/parallel_jobs/job_*.gids.txt(キャッシュ)、実測テレメトリは
 #   <run>/parallel_meta.json → layout_local_meta.json の parallel に畳み込み
@@ -410,18 +412,18 @@ python -m wu.layout.layout_local --base data --run <RUN> --galaxies all   # 逐�
 #   → layout_local_meta.json (銀河毎所要時間 p50/p95 = バッチ外挿の根拠)
 ```
 
-力モデル: 内部エッジ = igraph FR(3D)の形状 + **アンカーバネ**(銀河間リンクが多い記事ほど、
+力モデル: 内部エッジ = FR(3D)の形状 + **アンカーバネ**(銀河間リンクが多い記事ほど、
 リンク先銀河方向のボール境界面へ)+ 弾性 prior
 (FR 形状の保持)+ ボール内クランプ。銀河中心・半径は対象 run(--run、既定は正典 run)の
 galaxy_positions 由来。「銀河 = アンカー制約付きレイアウト単位」(results/SUMMARY.md §9 の
 確定条件)の実装そのもの。
 
-内部 FR は **マルチレベル初期化**: n ≥ `ml_threshold`(既定 2000)の銀河は
-Louvain 縮約 → クラスタ図の重み付き FR → 成員座標へ展開+決定的 jitter を **FR の初期座標**
-(`seed`)として `ml_niter`(既定 100)で refine する。FR コストは n^1.93 × niter に比例する
-ため、良初期座標に反復を費やす方が平坦アニールより速く・局所構造も保たれる
-(サンドボックス実測 n=2,500: **4.7× 高速かつ隣接再現率も向上**)。閾値未満の銀河は
-単一レベルの flat パスに完全一致(`--set layout_local.fr_mode=flat` で全体も再現 = 比較腕)。
+内部 FR は `wu/layout/force.py` が計算する。力の式と温度の下げ方は igraph の 3D 版と同じで、
+反発は近い記事どうしだけを 1 組ずつ、遠くは約 32 記事ずつの組の重心で計算する(力の誤差は約 2〜5%)。
+**マルチレベル初期化**: n ≥ `ml_threshold`(既定 2000)の銀河は Louvain 縮約 → クラスタ図の
+重み付き FR → 成員座標へ展開+決定的 jitter を初期座標とし、`ml_niter`(既定 60)回で整える。
+閾値未満(とクラスタが 1 つ)の銀河は、乱数の初期座標から 200 回反復する
+(`--set layout_local.fr_mode=flat` で全銀河をこちらにする = 比較腕)。
 アンカーバネは **セクタアンカー**: 記事毎にクロスリンクが最も多い**優勢隣接銀河**
 を方向に採用(2位が1位の半重量以上なら2方向をブレンド)、バネの強さは**確信度**
 =blend した隣接への重量シェアに比例(リンクが分散した記事は内部に留まる)。
