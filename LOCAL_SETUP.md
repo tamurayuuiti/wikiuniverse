@@ -83,7 +83,8 @@ data/
 ## 2. 環境要件
 
 - **Python 3.10–3.13**(検証: 3.11.2 / 3.13.11)
-- 依存: `pip install -r requirements.txt`(ピン留め — バージョンは同ファイルが正)
+- 依存: `pip install -r requirements.txt`(ピン留め — バージョンは同ファイルが正)。`indexed_bzip2` は
+  `body_edges` の展開を速くするもので、無い環境では警告を出して標準の `bz2` で動く(結果は同じ)
 - **ディスク**: フルパイプラインで ~15GB 空き(SQL ダンプ 1.3GB + XML 4.9GB + edges 1.14GB +
   本文 edges 0.6GB + parsed/community/final/layout/atlas 0.7GB)
 - **RAM**: 16GB でサブセット実験まで / **32GB 推奨**(全グラフ Leiden 用。実測の最大は `detect` の 8.5GB)
@@ -213,7 +214,7 @@ python -m wu run body_edges
 
 # 4) 座標 run の生成(マクロ+銀河 → 銀河内記事 → 出版)を新 run 名で
 python -m wu run layout_global layout_local publish --run <RUN>
-#   layout_local は並列ランチャ経由(事前計算 local_prep は初回のみ数分・全 run 共用、
+#   layout_local は並列ランチャ経由(事前計算 local_prep は十数秒・全 run 共用、
 #   LPT 分割の並列ジョブ → 走査なしマージ)。フルランの目安 ~5分(jobs=CPU 数)
 
 # 5) 配信とビューア

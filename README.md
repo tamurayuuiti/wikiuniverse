@@ -255,7 +255,7 @@ pagelinks 表はトランスクルード(ナビボックス等)由来リンク�
 
 ```bash
 python -m wu run download --set download.files=articles   # 約 4.9GB(resume 対応)
-python -m wu run body_edges                        # 約 2 分半(12 並列)
+python -m wu run body_edges                        # 約 1 分半(CPU 数だけ並列)
 #   派生実験: --set body_edges.strip_refs=true(引用内リンクも除去)
 
 python -m wu run dedup --set dedup.edges_in=edges_body_directed.bin \
