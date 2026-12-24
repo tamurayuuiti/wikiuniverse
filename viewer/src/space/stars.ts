@@ -10,7 +10,9 @@
 //   「引いても寄っても同じ星空」に見えるようにする(LOD の切り替えが無い)。
 // - 画面に掛からない銀河は、頂点の計算ごと省く(掛かるものは 1 つも省かない)。
 // - 処理が追いつかない環境では、暗い星から数を減らせる。
-// - 光は足し合わせるだけなので、描く順は結果に関わらない。
+// - 光は足し合わせるだけなので、描く順は結果に関わらない。ただし銀河ごとに描くと、同じ画素に
+//   続けて重なって足し合わせが詰まる(狭い画面の全景で約 1.7 倍)。大半の星が映る眺めでは、
+//   画面に散らばる明るい順に全部を描く。
 // - 色と明るさの圧縮は glow.ts が行う。ここでは光量をそのまま足し合わせる。
 
 import type { Atlas } from '@/data/atlas'
@@ -84,6 +86,8 @@ void main() {
 const SPREAD = 56
 /** 銀河ごとの値を並べるテクスチャの幅(シェーダの cell と同じ)。 */
 const ROW = 64
+/** 映る星の割合がこれを超えたら、銀河で選ばずに明るい順で全部を描く。 */
+const MOST = 0.6
 /** 一度に詰め替えて送る星の数。 */
 const BATCH = 1 << 16
 
@@ -95,6 +99,7 @@ export class Stars {
   private readonly vao: WebGLVertexArrayObject
   private readonly place: WebGLBuffer
   private readonly bright: WebGLBuffer
+  private readonly order: WebGLBuffer
   private readonly placeTex: WebGLTexture
   private readonly tintTex: WebGLTexture
   private readonly weightTex: WebGLTexture
@@ -104,6 +109,8 @@ export class Stars {
   private readonly firsts: Int32Array
   private readonly lengths: Int32Array
   private counts: Uint32Array
+  /** 描く星の数(counts の合計)。 */
+  private total: number
   private moving = true
   private shown: number
   private fraction: number
@@ -119,6 +126,7 @@ export class Stars {
     this.shown = from?.shown ?? a.mag.length
     this.counts = from?.counts ?? brightest(a.galaxies, a.mag, a.order, this.shown)
     this.fraction = from?.fraction ?? 1
+    this.total = from?.total ?? this.shown
     this.firsts = new Int32Array(G)
     this.lengths = new Int32Array(G)
     this.program = new Program(gl, VERT, FRAG, ['aStar', 'aMag'])
@@ -136,6 +144,9 @@ export class Stars {
     gl.bufferData(gl.ARRAY_BUFFER, a.mag, gl.STATIC_DRAW)
     gl.enableVertexAttribArray(1)
     gl.vertexAttribPointer(1, 1, gl.UNSIGNED_BYTE, true, 1, 0)
+    this.order = gl.createBuffer()
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.order)
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, a.order, gl.STATIC_DRAW)
     gl.bindVertexArray(null)
 
     this.rows = Math.max(1, Math.ceil(G / ROW))
@@ -169,7 +180,8 @@ export class Stars {
   setFraction(f: number): void {
     const { galaxies, mag, order } = this.atlas
     this.fraction = f
-    this.counts = brightest(galaxies, mag, order, Math.min(this.shown, Math.max(1, Math.floor(mag.length * f))))
+    this.total = Math.min(this.shown, Math.max(1, Math.floor(mag.length * f)))
+    this.counts = brightest(galaxies, mag, order, this.total)
   }
 
   /** 明るい順に shown 個まで場所が届いた。 */
@@ -239,6 +251,8 @@ export class Stars {
     this.upload()
     const k = ranges(galaxies, this.counts, i => camera.sees(galaxies[i], SPREAD), firsts, lengths)
     if (!k) return
+    let seen = 0
+    for (let i = 0; i < k; i++) seen += lengths[i]
     p.use()
     gl.uniformMatrix4fv(p.loc('viewMatrix'), false, camera.view)
     gl.uniformMatrix4fv(p.loc('projectionMatrix'), false, camera.proj)
@@ -254,7 +268,8 @@ export class Stars {
     gl.bindVertexArray(this.vao)
     gl.enable(gl.BLEND)
     gl.blendFunc(gl.ONE, gl.ONE)
-    if (this.multi) this.multi.multiDrawArraysWEBGL(gl.POINTS, firsts, 0, lengths, 0, k)
+    if (seen > this.total * MOST) gl.drawElements(gl.POINTS, this.total, gl.UNSIGNED_INT, 0)
+    else if (this.multi) this.multi.multiDrawArraysWEBGL(gl.POINTS, firsts, 0, lengths, 0, k)
     else for (let i = 0; i < k; i++) gl.drawArrays(gl.POINTS, firsts[i], lengths[i])
     gl.disable(gl.BLEND)
     gl.bindVertexArray(null)
@@ -264,7 +279,7 @@ export class Stars {
     const { gl } = this
     this.program.dispose()
     gl.deleteVertexArray(this.vao)
-    for (const b of [this.place, this.bright]) gl.deleteBuffer(b)
+    for (const b of [this.place, this.bright, this.order]) gl.deleteBuffer(b)
     for (const t of [this.placeTex, this.tintTex, this.weightTex]) gl.deleteTexture(t)
   }
 }
