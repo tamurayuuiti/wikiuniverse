@@ -61,7 +61,7 @@ export function Dock({ atlas }: { atlas: Atlas }) {
   return (
     <div className="dock">
       <div className="tools">
-        <button onClick={() => goHome()} disabled={scene.kind === 'universe'}>宇宙全体</button>
+        <button onClick={() => goHome()}>宇宙全体</button>
         <button onClick={() => void surprise()}>どこかへ</button>
         <button onClick={toggleBare}>表示を消す</button>
       </div>

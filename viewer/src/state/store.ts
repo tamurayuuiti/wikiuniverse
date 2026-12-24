@@ -10,7 +10,7 @@ import type { Article, Brief, Route } from '@/data/api'
 import type { Atlas } from '@/data/atlas'
 
 export type Scene =
-  | { kind: 'universe' }
+  | { kind: 'universe'; stay?: boolean } // stay = 視点を動かさずに選択だけ外した
   | { kind: 'galaxy'; gal: number }
   | { kind: 'article'; article: Article }
   | { kind: 'route'; route: Route; at: number }

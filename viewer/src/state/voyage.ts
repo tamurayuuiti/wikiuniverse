@@ -73,6 +73,13 @@ export function goHome(record = true): void {
   if (record) writeUrl('')
 }
 
+/** 記事の選択を外す。視点と、預かっている出発地はそのまま残す(次の星を選べるように)。 */
+export function deselect(): void {
+  ticket++
+  set({ scene: { kind: 'universe', stay: true }, hover: null, playing: false, busy: false })
+  writeUrl('')
+}
+
 /** 一段引く: 記事・航路 → 銀河 → 宇宙。 */
 export function stepBack(): void {
   const { scene, origin } = useStore.getState()

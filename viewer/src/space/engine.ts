@@ -18,7 +18,7 @@ import type { Atlas, Vec3 } from '@/data/atlas'
 import { fieldOf, galaxyOf, starPosition } from '@/data/atlas'
 import { useStore } from '@/state/store'
 import type { Hover, State } from '@/state/store'
-import { choose, openGalaxy, stepBack, visitStop } from '@/state/voyage'
+import { choose, deselect, openGalaxy, stepBack, visitStop } from '@/state/voyage'
 import { arrange } from './constellation'
 import { Glow } from './glow'
 import { LabelPainter } from './labels'
@@ -92,6 +92,7 @@ export class Engine {
   private moved = 0
   private pinch = 0
   private pickDue = 0
+  private clicked = -Infinity
   private slow = 0
   private quality = 0
 
@@ -146,8 +147,9 @@ export class Engine {
     this.clearLinks()
     // パネルに隠れない位置へ、注視点を画面の左へ寄せる。
     this.shiftGoal = sc.kind === 'universe' || this.w < 900 ? 0 : 175
-    if (sc.kind === 'universe') this.fly(this.home())
-    else if (sc.kind === 'galaxy') {
+    if (sc.kind === 'universe') {
+      if (!sc.stay) this.fly(this.home())
+    } else if (sc.kind === 'galaxy') {
       const g = this.atlas.galaxies[sc.gal]
       this.fly({ target: [g.x, g.y, g.z], dist: Math.max(g.r * 3.1, 2), pitch: 0.95 })
     } else if (sc.kind === 'article') this.enterArticle(sc.article)
@@ -638,7 +640,7 @@ export class Engine {
 
   private pick(x: number, y: number, s: State): Hover | null {
     const { atlas } = this
-    if (this.sky && this.time >= this.sky.born) {
+    if (this.sky) {
       let best = -1
       let bd = 26
       for (let i = 0; i < this.sky.spot.length; i++) {
@@ -687,10 +689,25 @@ export class Engine {
     return galaxy >= 0 ? { kind: 'galaxy', gal: galaxy, x, y } : null
   }
 
+  /** 開いている記事の星と、その下の題名の上か。 */
+  private onCenter(sky: Constellation, x: number, y: number): boolean {
+    const c = this.project(sky.center)
+    this.ctx.font = `600 21px ${getComputedStyle(this.root).fontFamily}`
+    const half = this.ctx.measureText(sky.article.title).width / 2
+    return Math.hypot(c.x - x, c.y - y) < 24 || (Math.abs(c.x - x) < half + 6 && Math.abs(c.y + 27 - y) < 18)
+  }
+
   private click(x: number, y: number): void {
     const s = useStore.getState()
     const h = this.pick(x, y, s)
-    if (!h) return
+    const now = performance.now()
+    const twice = now - this.clicked < 400
+    this.clicked = now
+    if (!h) {
+      // 何もない所を押したら記事の選択を外す(星をダブルクリックした 2 回目は除く)。
+      if (this.sky && !twice && !this.onCenter(this.sky, x, y)) deselect()
+      return
+    }
     if (h.kind === 'node' && this.sky) void choose(this.sky.article.related[h.index].id)
     else if (h.kind === 'star') void choose(h.id)
     else if (h.kind === 'galaxy') openGalaxy(h.gal)
@@ -708,6 +725,8 @@ export class Engine {
     const begin = (): void => {
       this.depart = 0
       useStore.setState({ started: true, playing: false })
+      // 飛んでいる途中で触れられたら、到着を待たずに星座を集める。
+      if (this.sky?.born === Infinity) this.sky.born = this.time
     }
     el.addEventListener('pointerdown', e => {
       el.setPointerCapture(e.pointerId)
