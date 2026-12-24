@@ -9,13 +9,19 @@
 # 形式(整数は可変長 varint か little-endian。圧縮は raw deflate):
 #   site.json            形式の版・データの版・各ファイルの大きさ
 #   d/<版>/universe.json 台帳(公開面と同じもの)
-#   d/<版>/pos.<k>.bin   星の位置。明るい順に区切り、先頭だけで宇宙が見える
+#   d/<版>/pos.<k>.bin   星の位置の上位バイト。明るい順に区切り、先頭だけで宇宙が見える
+#   d/<版>/fine.bin      星の位置の下位バイト(圧縮なし、記事番号順に 3 バイトずつ)。
+#                        近づいた銀河の分だけを読む
 #   d/<版>/{in,out}deg.bin, cross.bin, hop.bin   表(全記事ぶんを一度に読む)
 #   d/<版>/picks.json    行き先の候補
 #   d/<版>/<棚>.idx, <棚>.<k>.bin                棚 = 行を小片にまとめたもの
-#     棚: out / in 記事のリンク(星番号)   rel 関連記事   name 記事名
-#         pop 有名な順の検索用の名前   gram 2 文字の組 → pop の小片
-#         abc 五十音(バイト)順の検索用の名前   alias 別名の照合表
+#     棚: rel 関連記事   name 記事名   pop 有名な順の検索用の名前
+#         gram 2 文字の組 → pop の小片   abc 五十音(バイト)順の検索用の名前
+#         alias 別名の照合表
+#   d/<版>/{out,in}.idx, .<k>.bin   記事のリンク(星番号)。行を圧縮せずに続け、固定長の
+#     ブロックに切ったもの。航路は散らばった短い行を大量に読むので、1 行のために読む
+#     量を最小にする。位置は番号から計算できるので、目次はブロックごとの行数だけで済む。
+#     ブロックの先頭 2 バイト = そのブロックで始まる最初の行の位置(無ければ終端)。
 #
 # 注意:
 # - 読み手は viewer/src/data/site/。形式を変えるときは FORMAT と両方を改める。
@@ -41,9 +47,10 @@ from ..paths import Dirs
 from . import naming
 from .query import RELATED, SHARED_CAP, SHARED_MAX, Atlas, _gather
 
-FORMAT = 1
+FORMAT = 2
 FILE_MAX = 8_000_000
 PIECE = 2900          # 小片の、圧縮前のおおよその大きさ
+BLOCK = 512           # リンクのブロックの大きさ(先頭の 2 バイトを含む)
 POP_PIECE = 30_000    # pop は端から順に読むので大きめにする
 SITE_MAX = 1_000_000_000   # GitHub Pages の上限
 TOP = 9               # abc の小片ごとに覚える上位の数(検索の表示 8 件 + 1)
@@ -128,13 +135,64 @@ class Shelf:
         return self.name, self.files
 
 
+class Blocks:
+    """続いた行を固定長のブロックに切ってファイルへ書く(行はブロックをまたいでよい)。"""
+
+    def __init__(self, root: Path, name: str, block: int):
+        self.root, self.name, self.block, self.body = root, name, block, block - 2
+        self.per_file = FILE_MAX // block
+        self.count = []                         # ブロックごとの、そこで始まる行の数
+        self._rest = np.zeros(0, np.uint8)      # まだブロックに満たない分と、その中の行の始まり
+        self._starts = np.zeros(0, np.int64)
+        self._f = None
+
+    def add(self, body: bytes, starts: np.ndarray) -> None:
+        """続きの行。starts = body の中での各行の始まり。"""
+        self._starts = np.concatenate([self._starts, starts + len(self._rest)])
+        self._rest = np.concatenate([self._rest, np.frombuffer(body, np.uint8)])
+        self._flush()
+
+    def _flush(self) -> None:
+        """たまった分から、満ちたブロックを書き出す。"""
+        k = len(self._rest) // self.body
+        edge = np.arange(k + 1) * self.body
+        i = np.searchsorted(self._starts, edge)
+        count = np.diff(i)
+        first = np.append(self._starts, 0)[i[:-1]] - edge[:-1]
+        out = np.empty((k, self.block), np.uint8)
+        out[:, :2] = np.where(count > 0, first, self.body).astype("<u2").view(np.uint8).reshape(k, 2)
+        out[:, 2:] = self._rest[:edge[-1]].reshape(k, self.body)
+        while len(out):
+            room = -len(self.count) % self.per_file
+            if room == 0:
+                self._close()
+                self._f = open(self.root / f"{self.name}.{len(self.count) // self.per_file}.bin", "wb")
+                room = self.per_file
+            out[:room].tofile(self._f)
+            self.count += count[:room].tolist()
+            out, count = out[room:], count[room:]
+        self._rest, self._starts = self._rest[edge[-1]:], self._starts[i[-1]:] - edge[-1]
+
+    def _close(self) -> None:
+        if self._f:
+            self._f.close()
+
+    def done(self) -> tuple[str, list[int]]:
+        self._rest = np.append(self._rest, np.zeros(-len(self._rest) % self.body, np.uint8))
+        self._flush()
+        self._close()
+        n = len(self.count)
+        (self.root / f"{self.name}.idx").write_bytes(deflate(varints([n, *self.count])))
+        return self.name, [min(self.per_file, n - i) * self.block for i in range(0, n, self.per_file)]
+
+
 # ---- 棚 ---------------------------------------------------------------------
 
-def _links(root, out, name, piece):
-    """リンクの行。先頭は自分の番号との差、以降は昇順の差分。"""
+def _links(root, out, name, block):
+    """リンクの行: 本数、自分の番号との差、以降は昇順の差分。"""
     at = Atlas(root)
     ptr, idx = (at.out_ptr, at.out_idx) if name == "out" else (at.in_ptr, at.in_idx)
-    shelf = Shelf(out, name)
+    shelf = Blocks(out, name, block)
     for s in range(0, at.n, 50_000):
         e = min(at.n, s + 50_000)
         v = np.asarray(idx[ptr[s]:ptr[e]], np.int64)
@@ -145,19 +203,17 @@ def _links(root, out, name, piece):
         first[1:] = own[1:] != own[:-1]
         x = np.diff(v, prepend=0)
         x[first] = zigzag(v[first] - own[first] - s)
-        b = varints(x)
+        at_row = ptr[s:e] - ptr[s]
+        x = np.insert(x, at_row, np.diff(ptr[s:e + 1]))     # 各行の前に本数を置く
         w = np.concatenate([[0], np.cumsum(widths(x))])
-        row = w[ptr[s:e + 1] - ptr[s]]
-        c = cut(np.diff(row), piece)
-        for i, j in zip(c, c[1:]):
-            shelf.add(j - i, varints(np.diff(ptr[s + i:s + j + 1])) + b[row[i]:row[j]])
+        shelf.add(varints(x), w[at_row + np.arange(e - s)])
     return shelf.done()
 
 
 def _names(root, out, piece):
     at = Atlas(root)
     shelf, buf = Shelf(out, "name"), bytes(at.t_buf)
-    c = cut(np.diff(at.t_off), int(piece * 2.3))
+    c = cut(np.diff(at.t_off), int(piece * 0.7))    # 少しずつ散らばって要るので小さめにする
     for i, j in zip(c, c[1:]):
         shelf.add(j - i, buf[at.t_off[i]:at.t_off[j] - 1])
     return shelf.done()
@@ -266,9 +322,8 @@ def _tables(root, out):
     while cuts[-1] < at.n:
         cuts.append(min(at.n, cuts[-1] + POS_STEP))
     for k, (i, j) in enumerate(zip(cuts, cuts[1:])):
-        p = pos[order[i:j]]                      # 上位バイト x,y,z → 下位バイト x,y,z
-        (out / f"pos.{k}.bin").write_bytes(
-            deflate(p[:, :, 1].T.tobytes() + p[:, :, 0].T.tobytes()))
+        (out / f"pos.{k}.bin").write_bytes(deflate(pos[order[i:j], :, 1].T.tobytes()))
+    (out / "fine.bin").write_bytes(pos[:, :, 0].tobytes())
 
     picks = {key: [[b["id"], b["title"], b["galaxy"]]
                    for b in at.picks(PICKS, seed=1, known=known)]
@@ -402,12 +457,13 @@ def main(a) -> None:
     dirs = Dirs(a.base)
     root, site = dirs.atlas, dirs.ensure(dirs.site)
     piece = getattr(a, "piece", None) or PIECE
+    block = getattr(a, "block", None) or BLOCK
 
     def log(m):
         print(f"[site] {m} ({time.time() - t0:.0f}s)", flush=True)
     with open(root / "universe.json", encoding="utf-8") as f:
         meta = json.load(f)["meta"]
-    version = hashlib.sha1(f"{FORMAT}:{piece}:{meta['generated_at']}".encode()).hexdigest()[:10]
+    version = hashlib.sha1(f"{FORMAT}:{piece}:{block}:{meta['generated_at']}".encode()).hexdigest()[:10]
     out, head = site / "d" / version, site / "site.json"
     if a.force or not head.exists() or json.loads(head.read_text("utf-8"))["version"] != version:
         head.unlink(missing_ok=True)   # 途中で止まった生成物を、完成品として配らない
@@ -417,8 +473,8 @@ def main(a) -> None:
         shutil.copyfile(root / "universe.json", out / "universe.json")
         jobs = a.jobs or max(1, min(12, (os.cpu_count() or 2) - 2))
         with ProcessPoolExecutor(min(jobs, 6)) as pool:
-            tasks = [pool.submit(_links, root, out, "in", piece),
-                     pool.submit(_links, root, out, "out", piece),
+            tasks = [pool.submit(_links, root, out, "in", block),
+                     pool.submit(_links, root, out, "out", block),
                      pool.submit(_popular, root, out, piece * POP_PIECE // PIECE, piece),
                      pool.submit(_sorted_names, root, out, piece),
                      pool.submit(_names, root, out, piece),
@@ -432,7 +488,7 @@ def main(a) -> None:
         shutil.rmtree(work)
         head.write_text(json.dumps({
             "format": FORMAT, "version": version, "generated_at": meta["generated_at"],
-            "pos": cuts, "shelves": dict(shelves)}, separators=(",", ":")), "utf-8")
+            "pos": cuts, "block": block, "shelves": dict(shelves)}, separators=(",", ":")), "utf-8")
         log("関連記事")
     app = copy_app(site)
     total = sum(p.stat().st_size for p in site.rglob("*") if p.is_file())

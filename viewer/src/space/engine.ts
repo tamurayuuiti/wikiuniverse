@@ -15,7 +15,7 @@
 import * as THREE from 'three'
 import type { Article, Stop } from '@/data/api'
 import type { Atlas, Vec3 } from '@/data/atlas'
-import { fieldOf, galaxyOf, isPlaced, starPosition } from '@/data/atlas'
+import { COARSE, fieldOf, galaxyOf, isPlaced, starPosition } from '@/data/atlas'
 import { stopsOf, useStore } from '@/state/store'
 import type { Hover, RouteScene, State } from '@/state/store'
 import { choose, deselect, openGalaxy, stepBack, visitStop } from '@/state/voyage'
@@ -33,6 +33,8 @@ const HOME: View = { target: [-95, 0, 0], dist: 1950, yaw: -1.25, pitch: 0.95 }
 const INK = '#eef2ff'
 /** 自動の旅で各駅にとどまる時間(字幕を読み終えられる長さ)。 */
 const STAY_SECS = 5.5
+/** 星の位置のずれがこの大きさ(画面の px)になる前に、細かい位置を読む。 */
+const BLUR = 0.75
 /** 年や日付の記事は、どこでも上位に来て名札を占めるので出さない(指せば出る)。 */
 const DATE = /^(紀元前)?\d+(年|月|世紀)/
 
@@ -69,6 +71,7 @@ export class Engine {
   private readonly fieldColor: string[]
   private readonly vec = new THREE.Vector3()
   private links: THREE.LineSegments | null = null
+  private linkOf: Article | Stop | null = null
   private linkGain = 0
   private linkCount = 1
   private sky: Constellation | null = null
@@ -94,6 +97,7 @@ export class Engine {
   private moved = 0
   private pinch = 0
   private pickDue = 0
+  private fineDue = 0
   private clicked = -Infinity
   private slow = 0
   private quality = 0
@@ -113,6 +117,10 @@ export class Engine {
     this.ctx = ctx
     this.stars = new Stars(atlas)
     atlas.onPlaced?.(shown => this.stars.setShown(shown))
+    atlas.onRefined?.(gal => {
+      this.stars.refined(atlas.galaxies[gal].start, atlas.galaxies[gal].n)
+      this.placeLinks()
+    })
     this.glow = new Glow(this.renderer)
     this.scene.add(this.stars.points)
     this.camera.up.set(0, 0, 1)
@@ -146,6 +154,9 @@ export class Engine {
     if (s.scene === p.scene) return
     this.applyWeights()
     const sc = s.scene
+    // 着いたときには細かい位置で見えるよう、飛び立つ前に読み始める。
+    if (sc.kind === 'galaxy') this.refine([sc.gal])
+    else if (sc.kind === 'route') this.refine(sc.plan.options.flatMap(o => o.stops.map(x => x.galaxy)))
     if (sc.kind === 'route' && p.scene.kind === 'route' && sc.at === p.scene.at && sc.pick === p.scene.pick
       && sc.plan !== p.scene.plan && sc.plan.options[0] === p.scene.plan.options[0]) {
       // 同じ航路に、別の道が見つかって加わった。旅の途中なら眺めは変えない。
@@ -254,6 +265,7 @@ export class Engine {
     this.links.geometry.dispose()
     ;(this.links.material as THREE.Material).dispose()
     this.links = null
+    this.linkOf = null
   }
 
   private setLinks(a: Article | Stop): void {
@@ -261,19 +273,15 @@ export class Engine {
     const n = a.links.length
     if (!n) return
     this.linkCount = n
-    const pos = new Float32Array(n * 6)
     const col = new Float32Array(n * 6)
-    const from = starPosition(this.atlas, a.id, a.galaxy)
     const c = new THREE.Color()
     a.links.forEach((id, i) => {
       const g = galaxyOf(this.atlas.galaxies, id)
-      pos.set(from, i * 6)
-      pos.set(starPosition(this.atlas, id, g), i * 6 + 3)
       c.set(fieldOf(this.atlas, g).color)
       col.set([c.r * 0.5, c.g * 0.5, c.b * 0.5, c.r, c.g, c.b], i * 6)
     })
     const geo = new THREE.BufferGeometry()
-    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3))
+    geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 6), 3))
     geo.setAttribute('color', new THREE.BufferAttribute(col, 3))
     this.links = new THREE.LineSegments(
       geo,
@@ -289,7 +297,42 @@ export class Engine {
     )
     this.links.frustumCulled = false
     this.linkGain = 0
+    this.linkOf = a
+    this.placeLinks()
     this.scene.add(this.links)
+  }
+
+  /** リンクの両端を、いま分かっている星の位置に合わせる。 */
+  private placeLinks(): void {
+    const { atlas, links, linkOf } = this
+    if (!links || !linkOf) return
+    const pos = links.geometry.getAttribute('position') as THREE.BufferAttribute
+    const from = starPosition(atlas, linkOf.id, linkOf.galaxy)
+    linkOf.links.forEach((id, i) => {
+      pos.set(from, i * 6)
+      pos.set(starPosition(atlas, id), i * 6 + 3)
+    })
+    pos.needsUpdate = true
+  }
+
+  // ---- 細かい位置 -----------------------------------------------------------
+
+  private refine(gals: number[]): void {
+    this.atlas.refine?.(gals).catch(() => undefined) // 読めなければ、およその位置のまま
+  }
+
+  /** およその位置では画面上のずれが見えうるほど近い銀河を、細かくする。 */
+  private refineNear(): void {
+    const near: number[] = []
+    this.atlas.galaxies.forEach((g, i) => {
+      const p = this.project([g.x, g.y, g.z])
+      if (p.depth <= -g.r) return
+      const px = this.pxPer(Math.max(p.depth - g.r, 0.2)) // 銀河のいちばん手前で
+      if (g.r * COARSE * px * this.dpr < BLUR) return
+      const out = p.depth > g.r ? g.r * px + 50 : Infinity
+      if (p.x > -out && p.x < this.w + out && p.y > -out && p.y < this.h + out) near.push(i)
+    })
+    if (near.length) this.refine(near)
   }
 
   // ---- 毎フレーム -----------------------------------------------------------
@@ -359,6 +402,11 @@ export class Engine {
     this.renderer.render(this.scene, this.camera)
     this.glow.present(this.gain)
     this.drawOverlay(s, dt)
+    // 飛行中に通り過ぎるだけの銀河は読まない(横移動を終え、寄り始めたら読む)。
+    if (this.atlas.refine && now > this.fineDue && this.rig.progress >= 1) {
+      this.fineDue = now + 200
+      this.refineNear()
+    }
     if (this.pointer && !this.rig.flying && now > this.pickDue) {
       this.pickDue = now + 40
       this.setHover(this.pick(this.pointer.x, this.pointer.y, s))

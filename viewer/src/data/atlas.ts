@@ -61,7 +61,14 @@ export interface Atlas extends Universe {
   mag: Uint8Array
   /** 星が明るい順に少しずつ届くとき、届いた数を知らせる先を決める。 */
   onPlaced?: (tell: (shown: number) => void) => void
+  /** 銀河の中の細かい位置を読む(静的サイト版は、近くで見る銀河の分だけを後から読む)。 */
+  refine?: (gals: Iterable<number>) => Promise<void>
+  /** 細かい位置が届いた銀河を知らせる先を決める。 */
+  onRefined?: (tell: (gal: number) => void) => void
 }
+
+/** 細かい位置が届くまでの、座標のずれの最大(銀河の半径に対する比。各軸)。 */
+export const COARSE = 128 / 32767
 
 export const isPlaced = (a: Atlas, id: number): boolean => a.local[id * 3] !== UNPLACED
 

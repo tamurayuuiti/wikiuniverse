@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import urllib.request
+import zlib
 from argparse import Namespace
 from pathlib import Path
 
@@ -136,6 +137,20 @@ def check_related(d, at):
     site._W.clear()
 
 
+def check_stars(d, H):
+    """2 つに分けた星の位置(上位・下位バイト)を合わせると、元の位置に戻る。"""
+    out = d.site / "d" / H["version"]
+    raw = np.frombuffer((d.atlas / "stars.bin").read_bytes(), np.uint8)[8:]
+    pos, mag = raw[:6 * N].reshape(N, 3, 2), raw[6 * N:].astype(int)
+    order = np.argsort(-mag, kind="stable")
+    high = np.empty((N, 3), np.uint8)
+    for k, (i, j) in enumerate(zip(H["pos"], H["pos"][1:])):
+        part = zlib.decompress((out / f"pos.{k}.bin").read_bytes(), -15)
+        high[order[i:j]] = np.frombuffer(part, np.uint8).reshape(3, j - i).T
+    low = np.frombuffer((out / "fine.bin").read_bytes(), np.uint8).reshape(N, 3)
+    assert (pos == np.stack([low, high], 2)).all()
+
+
 def check_http():
     srv = make_site_server(BASE, "127.0.0.1", 0)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -159,7 +174,7 @@ def main():
     d = write_world()
     at = Atlas(d.atlas)
     check_related(d, at)
-    args = Namespace(base=BASE, jobs=2, force=False, piece=60)
+    args = Namespace(base=BASE, jobs=2, force=False, piece=60, block=40)
     site.main(args)
     head = d.site / "site.json"
     made = head.stat().st_mtime_ns
@@ -170,6 +185,7 @@ def main():
         for k, size in enumerate(files):
             assert (d.site / "d" / H["version"] / f"{name}.{k}.bin").stat().st_size == size
     assert not (d.site / "d" / "work").exists()
+    check_stars(d, H)
     check_http()
 
     ans = Path(BASE) / "answers.json"

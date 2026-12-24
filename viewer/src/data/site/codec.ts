@@ -35,6 +35,11 @@ export class Varints {
     return x % 2 ? -(x + 1) / 2 : x / 2
   }
 
+  /** n 個の値を読み飛ばす。 */
+  skip(n: number): void {
+    while (n > 0) if (this.b[this.at++] < 128) n--
+  }
+
   bytes(n: number): Uint8Array {
     return this.b.subarray(this.at, (this.at += n))
   }
