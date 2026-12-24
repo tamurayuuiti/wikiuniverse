@@ -216,6 +216,23 @@ def stream_decompressed(path: str, chunk_bytes: int = 1 << 26, skip_to: int = 0)
             yield off, out
 
 
+def stream_lines(path: str, chunk_bytes: int = 1 << 24):
+    """解凍した中身を、行の終わりで区切った塊にして yield する。
+
+    SQL ダンプは 1 行に 1 件以上のレコードが丸ごと入る(値の中の改行は \\n と書かれる)ので、
+    塊ごとに解析しても、境目でレコードが欠けない。
+    """
+    rest = []
+    for _, chunk in stream_decompressed(path, chunk_bytes):
+        cut = chunk.rfind(b"\n") + 1
+        if cut:
+            yield b"".join((*rest, chunk[:cut]))
+            rest = []
+        rest.append(chunk[cut:])
+    if any(rest):
+        yield b"".join(rest)
+
+
 def read_ahead(items):
     """次の 1 件を別スレッドで先に作っておく(解凍やファイルの読み込みを、解析と並べて進める)。"""
     it, end = iter(items), object()

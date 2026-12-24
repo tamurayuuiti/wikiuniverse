@@ -13,7 +13,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from .dumpio import map_chunks, read_json, stream_decompressed, write_json
+from .dumpio import map_chunks, read_json, stream_lines, write_json
 from hashlib import blake2b
 
 # ---------------------------------------------------------------- hashing ---
@@ -66,10 +66,9 @@ def build_page_artifacts(page_gz: str, parsed_dir: str, meta_path: str, chunk_by
     t0 = time.time()
     schema = pa.schema([("page_id", pa.int64()), ("title", pa.string())])
     ids, hashes, arts, n_rows = [], [], [], 0
-    chunks = (c for _, c in stream_decompressed(page_gz, chunk_bytes))
     with pq.ParquetWriter(os.path.join(parsed_dir, "articles.parquet"), schema,
                           compression="zstd") as writer:
-        for n, pid, hv, art, titles in map_chunks(_page_rows, chunks):
+        for n, pid, hv, art, titles in map_chunks(_page_rows, stream_lines(page_gz, chunk_bytes)):
             n_rows += n
             ids.append(pid)
             hashes.append(hv)
@@ -116,8 +115,7 @@ def build_linktarget_artifacts(lt_gz: str, parsed_dir: str, meta_path: str, chun
     """linktarget.sql.gz の解析 -> lt_hash_ns0.npy: lt_id で索引される dense int64 配列。
     ns0 ターゲットは blake2b64(lt_title)、欠落/非 ns0 は 0 を保持する。"""
     t0 = time.time()
-    chunks = (c for _, c in stream_decompressed(lt_gz, chunk_bytes))
-    n_rows, ids, hashes = zip(*map_chunks(_linktarget_rows, chunks))
+    n_rows, ids, hashes = zip(*map_chunks(_linktarget_rows, stream_lines(lt_gz, chunk_bytes)))
     ids, hashes = np.concatenate(ids), np.concatenate(hashes)
     counts = {"rows": sum(n_rows), "ns0": len(ids)}
     max_id = int(ids.max(initial=0))
@@ -155,8 +153,7 @@ def build_redirect_artifacts(rd_gz: str, parsed_dir: str, meta_path: str, chunk_
     article_ids = np.load(os.path.join(parsed_dir, "article_ids.npy"))
 
     t0 = time.time()
-    chunks = (c for _, c in stream_decompressed(rd_gz, chunk_bytes))
-    n_rows, froms, hashes = zip(*map_chunks(_redirect_rows, chunks))
+    n_rows, froms, hashes = zip(*map_chunks(_redirect_rows, stream_lines(rd_gz, chunk_bytes)))
     rf, hv = np.concatenate(froms), np.concatenate(hashes)
     pos = np.minimum(np.searchsorted(all_h, hv), len(all_h) - 1)
     found = all_h[pos] == hv
