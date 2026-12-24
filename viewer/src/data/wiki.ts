@@ -10,10 +10,19 @@ export interface Summary {
   image?: string
 }
 
+export const LICENSE_URL = 'https://creativecommons.org/licenses/by-sa/4.0/deed.ja'
+
 const cache = new Map<string, Promise<Summary | null>>()
 
 export function wikiUrl(title: string): string {
   return `https://ja.wikipedia.org/wiki/${encodeURIComponent(title.replace(/ /g, '_'))}`
+}
+
+/** 画像の URL → 作者とライセンスの載っているページ(読み取れなければ null)。 */
+export function imagePage(src: string): string | null {
+  // …/wikipedia/commons/thumb/a/ab/<ファイル名>/320px-<ファイル名> か、thumb の無い形
+  const m = /^https:\/\/(?:upload|thumb)\.wikimedia\.org\/wikipedia\/[^/]+\/(?:thumb\/)?[0-9a-f]\/[0-9a-f]{2}\/([^/?#]+)/.exec(src)
+  return m && `https://ja.wikipedia.org/wiki/${encodeURIComponent('ファイル')}:${m[1]}`
 }
 
 export function fetchSummary(title: string): Promise<Summary | null> {

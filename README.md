@@ -53,6 +53,7 @@ python -m wu run all --config configs/canonical.json \
 wikiuniverse/
 ├── README.md              # 本書(概要・全工程のコマンド・指標定義)
 ├── LOCAL_SETUP.md         # 環境構築・データ取得・フルパイプライン・座標 run 運用
+├── LICENSE                # プログラムのライセンス(MIT)
 ├── PROVENANCE.json        # 基準ダンプ(2026-09-02 版)の SHA-256
 ├── requirements.txt       # Python 依存(検証バージョン準拠)
 ├── configs/               # 設定(追跡ファイル = 単一の真実源)
@@ -514,6 +515,12 @@ python -m wu serve --site                 # 公開先と同じ条件で確かめ
   残り(計約 4 MB)は眺めている間に届く。下位バイトは、画面上のずれが見えるほど近づいた
   銀河の分だけを後から読む(`space/engine.ts` の `BLUR`)。
 
+公開する場所が決まったら、画面のビルドのときに環境変数 `SITE_URL`(末尾は `/`)を渡すと、
+共有したときの画像(`viewer/public/share.jpg`)とページの URL が見出しに入る。
+出典とライセンスの表示は、画面の「このサイトについて」(`viewer/src/ui/About.tsx`)と、データと
+一緒に配る `viewer/public/license.txt` にある(変えるときは両方を直す)。使用している
+ソフトウェアの著作権表示 `third-party.txt` は、ビルドのときに作る。
+
 「おまかせ」などの行き先は、書き出しのときに選んだ候補(2 種類、各 2,048 件)から出す。
 サーバの答えとの照合は `node viewer/tests/site.check.ts <data/site> <answers.json>`
 (`tests/test_site.py` が小さな宇宙で実行する)。航路と関連記事の式は `wu/atlas/query.py` と
@@ -566,6 +573,14 @@ out_ratio・conductance・サイズの分布、コミュニティ間エッジ to
 フルグラフの本流は 2 段階分割: ① 一括 Leiden でマクロ(~63)② subdivide でマクロ内を
 再帰分割して銀河(~1,535)③ 各銀河を独立バッチでローカルレイアウト。境界情報は
 「隣接コミュニティ ID + 集約重み + アンカー座標」のみを渡す(銀河間リンク全量は渡さない)。
+
+## ライセンス
+
+- プログラム: [MIT License](LICENSE)
+- 生成データ(公開面と静的サイトのデータ): ウィキペディア日本語版のダンプを加工したもので、
+  原文と同じ [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/deed.ja)。
+  出典と加えた変更は [viewer/public/license.txt](viewer/public/license.txt)。
+- 非公式のもので、ウィキメディア財団とは関係ない。
 
 ## コミット規約
 

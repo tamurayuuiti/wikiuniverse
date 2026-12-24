@@ -13,7 +13,7 @@ import type { Atlas, Galaxy, Universe } from '../atlas.ts'
 import { inflate } from './codec.ts'
 import { parseIndeg } from './graph.ts'
 import type { Head } from './library.ts'
-import { reader } from './net.ts'
+import { get, reader } from './net.ts'
 import type { Read } from './shelf.ts'
 import type { Answer, Ask, Method } from './worker.ts'
 
@@ -112,8 +112,8 @@ function refiner(read: Read, galaxies: Galaxy[], local: Int16Array, tell: (gal: 
 }
 
 export async function loadSite(onProgress: (p: number) => void): Promise<Atlas> {
-  const res = await fetch('site.json', { cache: 'no-cache' })
-  if (!res.ok) throw new Error('データがありません(python -m wu run site で生成)')
+  if (!('DecompressionStream' in window)) throw new Error('このブラウザは古いため表示できません。新しい版に更新してお試しください')
+  const res = await get('site.json', { cache: 'no-cache' }, 'データがありません(python -m wu run site で生成)')
   const head = (await res.json()) as Head
   if (head.format !== FORMAT) throw new Error(`データ形式 ${head.format} には対応していません(対応: ${FORMAT})`)
   const base = new URL(`d/${head.version}/`, document.baseURI).href
@@ -159,7 +159,7 @@ export async function loadSite(onProgress: (p: number) => void): Promise<Atlas> 
   const refine = refiner(read, u.galaxies, local, gal => refined(gal))
   settle = id => refine([galaxyOf(u.galaxies, id)]).catch(() => undefined)
   return {
-    ...u, local, mag, refine,
+    ...u, meta: { ...u.meta, dump_date: head.dump_date }, local, mag, refine,
     onRefined: f => {
       refined = f
     },

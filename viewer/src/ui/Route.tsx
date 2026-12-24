@@ -9,6 +9,7 @@ import type { Atlas } from '@/data/atlas'
 import { fieldOf } from '@/data/atlas'
 import type { Reason } from '@/data/reason'
 import { fetchReason } from '@/data/reason'
+import { LICENSE_URL } from '@/data/wiki'
 import { stopsOf, useStore } from '@/state/store'
 import type { RouteScene } from '@/state/store'
 import { openArticle, pickOption, seekNear, setPlaying, setPreview, visitStop } from '@/state/voyage'
@@ -132,7 +133,7 @@ export function RouteCard({ atlas, scene }: { atlas: Atlas; scene: RouteScene })
         ))}
       </ol>
       {here ? <Lead key={here.id} title={here.title} />
-        : <p className="count">引用: ウィキペディア日本語版(CC BY-SA 4.0)</p>}
+        : <p className="count">引用: ウィキペディア日本語版(<a href={LICENSE_URL} target="_blank" rel="noreferrer">CC BY-SA 4.0</a>)</p>}
     </Card>
   )
 }

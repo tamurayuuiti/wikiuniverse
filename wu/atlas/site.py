@@ -7,7 +7,7 @@
 # - ビルド済みの静的サイト版ビューア(viewer/dist-site)を同じ場所へ置く。
 #
 # 形式(整数は可変長 varint か little-endian。圧縮は raw deflate):
-#   site.json            形式の版・データの版・各ファイルの大きさ
+#   site.json            形式の版・データの版・元のダンプの日付・各ファイルの大きさ
 #   d/<版>/universe.json 台帳(公開面と同じもの)
 #   d/<版>/pos.<k>.bin   星の位置の上位バイト。明るい順に区切り、先頭だけで宇宙が見える
 #   d/<版>/fine.bin      星の位置の下位バイト(圧縮なし、記事番号順に 3 バイトずつ)。
@@ -452,6 +452,11 @@ def copy_app(site: Path) -> bool:
     return True
 
 
+def _dump_date(dirs: Dirs) -> str | None:
+    """元にしたダンプの日付(画面の出典に示す)。記録が無ければ None。"""
+    return json.loads(dirs.meta.read_text("utf-8")).get("dump_date") if dirs.meta.exists() else None
+
+
 def main(a) -> None:
     t0 = time.time()
     dirs = Dirs(a.base)
@@ -490,6 +495,9 @@ def main(a) -> None:
             "format": FORMAT, "version": version, "generated_at": meta["generated_at"],
             "pos": cuts, "block": block, "shelves": dict(shelves)}, separators=(",", ":")), "utf-8")
         log("関連記事")
+    info, date = json.loads(head.read_text("utf-8")), _dump_date(dirs)
+    if info.get("dump_date") != date:
+        head.write_text(json.dumps({**info, "dump_date": date}, separators=(",", ":")), "utf-8")
     app = copy_app(site)
     total = sum(p.stat().st_size for p in site.rglob("*") if p.is_file())
     log(f"done: {total / 1e6:.0f} MB / 版 {version}")

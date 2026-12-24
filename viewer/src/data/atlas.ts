@@ -46,7 +46,7 @@ export interface Galaxy {
 }
 
 export interface Universe {
-  meta: { schema_version: number; generated_at: string; n_articles: number; n_links: number }
+  meta: { schema_version: number; generated_at: string; n_articles: number; n_links: number; dump_date?: string }
   fields: Field[]
   macros: Macro[]
   galaxies: Galaxy[]

@@ -118,7 +118,8 @@ kbd { font: 12px/1 ui-monospace, monospace; padding: 4px 7px; border: 1px solid 
 .sub { color: var(--dim); margin-top: -4px; }
 .lead p { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 7; overflow: hidden; color: #ccd4e8; line-height: 1.75; }
 .lead img { float: right; width: 96px; max-height: 128px; object-fit: cover; margin: 4px 0 8px 14px; border-radius: 4px; }
-.lead a { color: var(--dim); }
+.lead .pic:hover img { filter: brightness(1.15); }
+.lead a, .count a { color: var(--dim); }
 .lead a:hover { color: var(--ink); }
 .lead small { display: block; clear: both; margin-top: 5px; font-size: 11px; color: var(--faint); }
 .lead.wait { height: 120px; }
@@ -161,6 +162,25 @@ mark { background: none; color: #ffe7b0; font-weight: 600; }
 .caption small { display: block; font: 12px/1.6 'Yu Gothic UI', 'Hiragino Sans', sans-serif; color: var(--dim); }
 @keyframes rise { from { opacity: 0; transform: translateY(8px); } }
 
+/* ---- このサイトについて ---- */
+.about-open { font-size: 12px; color: var(--dim); text-decoration: underline; text-underline-offset: 3px; text-shadow: 0 0 6px #04060d, 0 0 3px #04060d; }
+.about-open:hover { color: var(--ink); }
+.dock .about-open { order: 3; }
+.welcome .about-open { margin-top: 16px; }
+.about { width: min(600px, calc(100% - 24px)); max-height: calc(100% - 40px); margin: auto; padding: 0; overflow-y: auto; text-align: left;
+  background: #0a0d1a; color: var(--ink); border: 1px solid var(--line); border-radius: 12px; scrollbar-width: thin; scrollbar-color: rgba(163, 180, 230, 0.3) transparent; }
+.about::backdrop { background: rgba(4, 6, 13, 0.6); }
+.about > div { padding: 24px 28px; }
+.about > div h1 { font: 600 22px/1.4 var(--serif); letter-spacing: 0; margin: 0 0 10px; }
+.about h2 { font-size: 14px; font-weight: 600; margin: 20px 0 6px; }
+.about p, .about li { margin: 0; font-size: 14px; line-height: 1.8; color: #ccd4e8; }
+.about li { position: relative; padding-left: 15px; }
+.about li + li { margin-top: 6px; }
+.about li::before { content: ''; position: absolute; left: 1px; top: 11px; width: 5px; height: 5px; border-radius: 50%; background: var(--faint); }
+.about a { color: #b9c8ff; text-underline-offset: 3px; }
+.about .main { margin-top: 22px; padding: 7px 18px; border-radius: 8px; background: #dfe6fb; color: #10142a; font-size: 13px; font-weight: 600; }
+.about .main:hover { background: #fff; }
+
 /* ---- 下の道具 ---- */
 .dock { position: absolute; left: 190px; right: 390px; bottom: 22px; display: flex; flex-direction: column; align-items: center; gap: 10px; pointer-events: none; z-index: 2; }
 .dock > * { pointer-events: auto; }
@@ -184,6 +204,9 @@ mark { background: none; color: #ffe7b0; font-weight: 600; }
 @keyframes sweep { from { background-position: -70% 0; } to { background-position: 170% 0; } }
 
 .boot { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 16px; padding: 24px; color: var(--dim); font-family: var(--serif); font-size: 17px; }
+.boot p { max-width: 32em; text-align: center; }
+.again { padding: 7px 18px; border: 1px solid var(--line); border-radius: 8px; font-size: 14px; }
+.again:hover { color: var(--ink); border-color: var(--dim); }
 .bar { width: 220px; height: 2px; background: var(--line); }
 .bar div { height: 100%; background: #dfe6fb; }
 

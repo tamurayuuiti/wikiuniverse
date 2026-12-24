@@ -4,7 +4,7 @@
 import { useEffect, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
 import type { Summary } from '@/data/wiki'
-import { fetchSummary, wikiUrl } from '@/data/wiki'
+import { LICENSE_URL, fetchSummary, imagePage, wikiUrl } from '@/data/wiki'
 
 export function Card({ color, label, children }: { color: string; label: string; children: ReactNode }) {
   return (
@@ -25,13 +25,20 @@ export function Lead({ title }: { title: string }) {
     }
   }, [title])
   if (s === undefined) return <div className="lead wait" aria-hidden="true" />
+  // 作者とライセンスを示せない画像は出さない。
+  const credit = s?.image ? imagePage(s.image) : null
   return (
     <div className="lead">
-      {s?.image && <img src={s.image} alt="" />}
+      {s?.image && credit && (
+        <a className="pic" href={credit} target="_blank" rel="noreferrer" title="画像の作者とライセンスを見る">
+          <img src={s.image} alt="画像の作者とライセンス" />
+        </a>
+      )}
       {s && <p>{s.extract}</p>}
       <small>
-        {s && '出典: ウィキペディア日本語版(CC BY-SA 4.0) ・ '}
+        {s && <>出典: ウィキペディア日本語版(<a href={LICENSE_URL} target="_blank" rel="noreferrer">CC BY-SA 4.0</a>) ・ </>}
         <a href={wikiUrl(title)} target="_blank" rel="noreferrer">記事を読む ↗</a>
+        {credit && <> ・ <a href={credit} target="_blank" rel="noreferrer">画像の出典 ↗</a></>}
       </small>
     </div>
   )
