@@ -19,6 +19,7 @@ from .query import RELATED, SHARED_CAP, SHARED_MAX
 WHY = 3               # 理由として見せる共通点の数
 WEB = RELATED * (RELATED - 1) // 2
 OUT, IN = 1, 2        # つながりの印(両方なら相互リンク)
+TILE = 1 << 17        # 1 度に数える相手の範囲(作業場所 1 MB が、CPU の 2 次キャッシュに収まる)
 
 
 @njit(cache=True)
@@ -53,23 +54,38 @@ def _insert(js, ps, c, j, p):
 
 
 @njit(cache=True)
-def _add(a, h, n, row, w):
+def _add(a, h, n, row, low, w):
     """row の全員に w を足し、初めて現れた相手を h に控える。控えた数を返す。"""
     for j in row:
-        if a[j] == 0.0:
-            h[n] = j
+        k = j - low
+        if a[k] == 0.0:
+            h[n] = k
             n += 1
-        a[j] += w
+        a[k] += w
     return n
 
 
 @njit(parallel=True, cache=True)
-def solve(s, e, op, oi, ip, ii, near, order, cross, norm, acc, hit, wout, win):
+def _cuts(ptr, idx, tiles):
+    """行ごとに、各区画(記事の番号 TILE 個ずつ)の始まる位置(最後は行の終わり)。"""
+    at = np.zeros((len(ptr) - 1, tiles + 1), ptr.dtype)
+    for v in prange(len(at)):
+        row = at[v]
+        for x in range(ptr[v], ptr[v + 1]):
+            row[idx[x] // TILE + 1] += 1
+        row[0] = ptr[v]
+        for t in range(tiles):
+            row[t + 1] += row[t]
+    return at
+
+
+@njit(parallel=True, cache=True)
+def solve(s, e, op, oi, ip, ii, ot, it, cross, norm, acc, hit, wout, win):
     """記事 s..e-1 の (件数, 番号, 点数, つながり, 理由, 関連記事どうしのリンク, 相互リンクの数)。
 
-    near は、リンク先・リンク元の行 (oi, ii) を「リンクの多い順の番号」で書き直したもの。
-    足す先の大半がリンクの多い記事なので、この番号で数えると作業場所が CPU のキャッシュに
-    収まり、待ちが大きく減る。order はその番号から記事の番号へ戻す表で、norm もこの順。
+    1 件につき平均 8 万回足す。足し先を全記事ぶん持つと CPU のキャッシュから溢れて待ちが
+    大半になるので、相手の番号を TILE 個ずつの区画に分け、区画ごとに足して選ぶ
+    (ot・it は、リンク先・リンク元の行の中で各区画が始まる位置)。
     acc・hit・wout・win は、スレッドごとの作業場所(すべて 0 で渡し、0 に戻して返す)。
     """
     m = e - s
@@ -81,36 +97,38 @@ def solve(s, e, op, oi, ip, ii, near, order, cross, norm, acc, hit, wout, win):
     web = np.zeros((m, WEB), np.uint8)
     mutual = np.zeros(m, np.int64)
     indeg, outdeg = np.diff(ip), np.diff(op)
-    nout, nin = near
     for r in prange(m):
         i, t = s + r, get_thread_id()
         a, h, wo, wi = acc[t], hit[t], wout[t], win[t]
         out, inn = oi[op[i]:op[i + 1]], ii[ip[i]:ip[i + 1]]
         co, ci = _common(out, indeg, cross), _common(inn, outdeg, cross)
         trust = 25.0 / (25.0 + len(out))
-        n = _add(a, h, 0, nout[op[i]:op[i + 1]], 0.6)
-        n = _add(a, h, n, nin[ip[i]:ip[i + 1]], 0.4)
         for v in co:
             wo[v] = 1.0 / np.log(2.0 + indeg[v])
-            n = _add(a, h, n, nin[ip[v]:ip[v + 1]], wo[v])
         for v in ci:
             wi[v] = trust / np.log(2.0 + outdeg[v])
-            n = _add(a, h, n, nout[op[v]:op[v + 1]], wi[v])
         c = 0
         js, ps = ids[r], score[r]
-        for q in range(n):
-            z = h[q]
-            p, a[z] = a[z], 0.0
-            # 相互リンクなら 2 倍になる。それでも届かない相手は、割り算をせずに外す。
-            if c == RELATED and 2 * p < ps[c - 1] * norm[z] * (1 - 1e-9):
-                continue
-            p /= norm[z]
-            j = order[z]
-            if j == i or cross[j]:
-                continue
-            if _has(out, j) and _has(inn, j):
-                p *= 2
-            c = _insert(js, ps, c, j, p)
+        for b in range(ot.shape[1] - 1):
+            low = b * TILE
+            n = _add(a, h, 0, oi[ot[i, b]:ot[i, b + 1]], low, 0.6)
+            n = _add(a, h, n, ii[it[i, b]:it[i, b + 1]], low, 0.4)
+            for v in co:
+                n = _add(a, h, n, ii[it[v, b]:it[v, b + 1]], low, wo[v])
+            for v in ci:
+                n = _add(a, h, n, oi[ot[v, b]:ot[v, b + 1]], low, wi[v])
+            for q in range(n):
+                j = low + h[q]
+                p, a[h[q]] = a[h[q]], 0.0
+                # 相互リンクなら 2 倍になる。それでも届かない相手は、割り算をせずに外す。
+                if c == RELATED and 2 * p < ps[c - 1] * norm[j] * (1 - 1e-9):
+                    continue
+                if j == i or cross[j]:
+                    continue
+                p /= norm[j]
+                if _has(out, j) and _has(inn, j):
+                    p *= 2
+                c = _insert(js, ps, c, j, p)
         x = y = 0
         while x < len(out) and y < len(inn):
             mutual[r] += out[x] == inn[y]
@@ -232,13 +250,11 @@ class Kin:
         numba.set_parallel_chunksize(8)      # 有名な記事が並ぶ所は重いので、細かく配る
         k = numba.get_num_threads()
         self.links = (at.out_ptr, np.array(at.out_idx), at.in_ptr, np.array(at.in_idx))
-        order = np.argsort(-(at.outdeg + at.indeg), kind="stable")
-        near = np.empty(at.n, np.int32)
-        near[order] = np.arange(at.n, dtype=np.int32)
-        norm = np.sqrt(at.outdeg + 2.0 * np.sqrt(at.indeg) + 25.0)
-        self.near = ((near[self.links[1]], near[self.links[3]]), order, np.array(at.cross),
-                     norm[order])
-        self.room = (np.zeros((k, at.n)), np.zeros((k, at.n), np.int32),
+        tiles = -(-at.n // TILE)
+        self.near = (_cuts(*self.links[:2], tiles), _cuts(*self.links[2:], tiles),
+                     np.array(at.cross),
+                     np.sqrt(at.outdeg + 2.0 * np.sqrt(at.indeg) + 25.0))
+        self.room = (np.zeros((k, TILE)), np.zeros((k, TILE), np.int32),
                      np.zeros((k, at.n)), np.zeros((k, at.n)))
 
     def solve(self, s: int, e: int):
