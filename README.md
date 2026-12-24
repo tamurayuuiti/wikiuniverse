@@ -1,5 +1,7 @@
 # wikiuniverse — jawiki 全記事グラフ「宇宙/銀河団/銀河/記事」可視化ツールキット
 
+**公開サイト**: <https://tamurayuuiti.github.io/wikiuniverse/>(記事を星として眺め、記事から記事へのリンクの航路をたどれる)
+
 **検証課題**: 「実際の jawiki グラフは、内部結合が強く・外部結合が弱く・計算的に独立させやすい単位に分割できるか?」
 
 検証結果と数値の正典 → [`results/SUMMARY.md`](results/SUMMARY.md)(判定: **B 条件付きで有望**、確定条件は同 §9)。
