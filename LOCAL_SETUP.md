@@ -42,14 +42,14 @@ wikiuniverse/
 │   ├── catparse.py         #   categorylinks → 記事×カテゴリ対(categories)
 │   ├── buildedges.py       #   pagelinks → 解決済みエッジ(チェックポイント resume 可)
 │   ├── stats.py            #   全グラフ次数統計・ハブ top
-│   ├── atlas/              #   ビューア公開面(出版・検索・関連・航路・配信サーバ)
+│   ├── atlas/              #   ビューア公開面(出版・検索・関連・航路・配信サーバ・静的サイト)
 │   ├── community/          #   コミュニティ検出+カタログ本体(fullgraph/analysis/purity/catalog)
 │   ├── layout/             #   座標生成本体(layout_global/layout_local/parallel/recompose)
 │   ├── audit/              #   読み取り専用監査 3 本(atlas/names/layout)
 │   ├── experiments/        #   [実験] サブセット抽出・端到解析・ハブ抑制・レポート・
 │   │                       #   本文次数比較ツール(canonical チェーン外)
 │   └── cli.py              #   python -m wu <sub>(serve/stages/plan/run + subset-id/subset-bfs/analyze)
-├── tests/                  # スクリプト式テスト 11 本 + fixture.py(共有合成データ)
+├── tests/                  # スクリプト式テスト 12 本 + fixture.py(共有合成データ)
 ├── viewer/                 # React+TS+three ビューア
 ├── notebooks/poc_colab.ipynb  # Colab 実行版 PoC(閲覧用)
 └── results/SUMMARY.md      # ★ 評価レポート(最新状態・テーマ別)
@@ -67,7 +67,8 @@ data/
 ├── final/       # [成果=契約] 銀河/マクロ台帳(galaxies / macros / pairs / catalog_meta)
 ├── layout/      # [成果] 座標 run 別ディレクトリ(命名 <YYYYMMDD>_<slug>、§6)
 │   └── <run>/   #   macro/galaxy/article_positions + layout_meta + preview + shards(キャッシュ)
-└── atlas/       # [成果=配信] ビューア公開面(universe.json + stars.bin + index/)
+├── atlas/       # [成果=配信] ビューア公開面(universe.json + stars.bin + index/)
+└── site/        # [中間] 静的サイト(README「静的サイト版」。約 315 MB、再生成可)
 ```
 
 - パスを触る改修は `wu/paths.py` の `Dirs` クラスと成果物レジストリ
@@ -233,6 +234,11 @@ python -m wu run layout_global layout_local publish --base data --run <RUN>
 # 5) 配信とビューア
 cd viewer && npm install && npm run build && cd ..
 python -m wu serve                # http://127.0.0.1:8000/
+
+# 6) 静的サイト(任意。サーバ無しで動く公開物を data/site/ に作る)
+cd viewer && npm run build:site && cd ..
+python -m wu run site
+python -m wu serve --site         # 手元での確認
 ```
 
 ### run の命名と採用

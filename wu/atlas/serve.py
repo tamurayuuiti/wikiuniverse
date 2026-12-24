@@ -8,16 +8,20 @@
 # - 個人のマシンで使うためのサーバ。既定は 127.0.0.1 だけで待ち受ける。
 # - 配るのは PUBLIC の 2 ファイルと viewer/dist の中だけ(索引は配らない)。
 # - 標準ライブラリだけで動かす(依存を増やさない)。
+# - --site は data/site/ をファイルとして配るだけの確認用(API は無い)。公開先と
+#   同じ条件になるよう、部分取得(Range)に応える。
 
 from __future__ import annotations
 
 import json
 import mimetypes
 import os
+import re
 import shutil
 import sys
 from functools import lru_cache
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import (BaseHTTPRequestHandler, SimpleHTTPRequestHandler,
+                         ThreadingHTTPServer)
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -153,9 +157,60 @@ def make_server(base, host: str, port: int) -> ThreadingHTTPServer:
     return Server((host, port), make_handler(root, make_api(Atlas(root))))
 
 
-def main(a) -> None:
+def make_site_handler(site: Path):
+    """静的サイトの配信。ファイルの一部だけの要求(Range: bytes=a-b)に応える。"""
+    class Handler(SimpleHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def __init__(self, *args, **kw):
+            super().__init__(*args, directory=str(site), **kw)
+
+        def do_GET(self) -> None:  # noqa: N802
+            m = re.fullmatch(r"bytes=(\d+)-(\d+)", self.headers.get("Range", ""))
+            path = Path(self.translate_path(self.path))
+            if not m or not path.is_file():
+                try:
+                    super().do_GET()
+                except (BrokenPipeError, ConnectionError):
+                    pass
+                return
+            size = path.stat().st_size
+            a, b = int(m[1]), min(int(m[2]), size - 1)
+            if a > b:
+                self.send_error(416)
+                return
+            with open(path, "rb") as f:
+                f.seek(a)
+                body = f.read(b - a + 1)
+            self.send_response(206)
+            self.send_header("Content-Type", self.guess_type(str(path)))
+            self.send_header("Content-Range", f"bytes {a}-{b}/{size}")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionError):
+                pass
+
+        def log_message(self, *_a) -> None:
+            pass
+    return Handler
+
+
+def make_site_server(base, host: str, port: int) -> ThreadingHTTPServer:
+    site = Dirs(base).site
+    if not (site / "site.json").exists():
+        raise FileNotFoundError(f"{site} がありません(python -m wu run site で生成)")
+    return Server((host, port), make_site_handler(site))
+
+
+def main_site(a) -> None:
+    main(a, make_site_server)
+
+
+def main(a, make=make_server) -> None:
     try:
-        srv = make_server(a.base, a.host, a.port)
+        srv = make(a.base, a.host, a.port)
     except FileNotFoundError as e:
         sys.exit(f"[serve] {e}")
     except OSError as e:

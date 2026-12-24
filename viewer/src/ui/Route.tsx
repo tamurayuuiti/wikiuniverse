@@ -4,13 +4,14 @@
 import { useEffect, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import type { Option, Stop } from '@/data/api'
+import { api } from '@/data/api'
 import type { Atlas } from '@/data/atlas'
 import { fieldOf } from '@/data/atlas'
 import type { Reason } from '@/data/reason'
 import { fetchReason } from '@/data/reason'
 import { stopsOf, useStore } from '@/state/store'
 import type { RouteScene } from '@/state/store'
-import { openArticle, pickOption, setPlaying, setPreview, visitStop } from '@/state/voyage'
+import { openArticle, pickOption, seekNear, setPlaying, setPreview, visitStop } from '@/state/voyage'
 import { Card, Lead } from './Card'
 
 const tone = (color: string): CSSProperties => ({ '--c': color }) as CSSProperties
@@ -74,6 +75,7 @@ export function RouteCard({ atlas, scene }: { atlas: Atlas; scene: RouteScene })
   const stops = stopsOf(scene)
   const here = at >= 0 ? stops[at] : null
   const end = at === stops.length - 1
+  const seekable = api.near !== undefined && !plan.options.some(o => o.key === 'near')
   const row = useRef<HTMLLIElement>(null)
   useEffect(() => {
     row.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
@@ -89,7 +91,7 @@ export function RouteCard({ atlas, scene }: { atlas: Atlas; scene: RouteScene })
         {here && <button onClick={() => visitStop(-1)}>全体を見る</button>}
         {here && <button onClick={() => void openArticle(here.id)}>この記事で降りる</button>}
       </div>
-      {!here && plan.options.length > 1 && (
+      {!here && (plan.options.length > 1 || seekable) && (
         <>
           <h2>道を選ぶ</h2>
           <ol className="options">
@@ -110,6 +112,10 @@ export function RouteCard({ atlas, scene }: { atlas: Atlas; scene: RouteScene })
               </li>
             ))}
           </ol>
+          {plan.searching && <p className="sub" role="status">ほかの道を探しています</p>}
+          {seekable && !plan.searching && (
+            <div className="acts"><button onClick={() => void seekNear()}>話題をつたう道を探す</button></div>
+          )}
         </>
       )}
       <h2>道のり</h2>

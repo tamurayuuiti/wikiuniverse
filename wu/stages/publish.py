@@ -3,6 +3,7 @@
 # 責務:
 # - 座標 run + カタログ + 記事間リンク → data/atlas/ の生成。
 #   配信は python -m wu serve(URL 契約は run 名と無縁に固定)。
+# - site: data/atlas/ → data/site/(計算するサーバが要らない静的サイト)の生成。
 #
 # 注意:
 # - run/galaxy_tag の既定 None = 共有パラメータへフォールバック
@@ -14,7 +15,7 @@ from __future__ import annotations
 
 from argparse import Namespace
 
-from ..atlas import build
+from ..atlas import build, site
 from ..pipeline.stage import Param, stage
 
 
@@ -42,3 +43,20 @@ def run_publish(ctx) -> None:
         base=str(ctx.dirs.base),
         galaxy_tag=p["galaxy_tag"] or ctx.shared["galaxy_tag"],
         run=p["run"] or ctx.shared["run"], links=p["links"]))
+
+
+@stage(
+    name="site",
+    title="静的サイトの生成(site/ への書き出し: サーバ無しで検索・関連・航路が動く)",
+    group="optional",
+    params=(
+        Param("jobs", int, 0, "並列数(0 = CPU に合わせる)"),
+        Param("rebuild", bool, False, "公開面が変わっていなくてもデータを作り直す"),
+    ),
+    inputs=("atlas.universe", "atlas.stars", "atlas.index"),
+    outputs=("site.head",),
+    always_run=True,  # データは公開面の版が同じなら使い回し、画面だけを置き直す
+)
+def run_site(ctx) -> None:
+    p = ctx.params
+    site.main(Namespace(base=str(ctx.dirs.base), jobs=p["jobs"], force=p["rebuild"]))

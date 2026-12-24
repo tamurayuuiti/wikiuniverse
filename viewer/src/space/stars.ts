@@ -85,11 +85,14 @@ export class Stars {
   private readonly textures: THREE.DataTexture[]
   private moving = true
   private readonly total: number
+  private shown: number
+  private fraction = 1
 
   constructor(a: Atlas) {
     const n = a.mag.length
     const G = a.galaxies.length
     this.total = n
+    this.shown = n
     const gal = new Uint16Array(n)
     a.galaxies.forEach((g, i) => gal.fill(i, g.start, g.start + g.n))
     const geo = new THREE.BufferGeometry()
@@ -157,7 +160,15 @@ export class Stars {
 
   /** 描く星の割合(暗い星から省く)。 */
   setFraction(f: number): void {
-    this.geo.setDrawRange(0, Math.max(1, Math.floor(this.total * f)))
+    this.fraction = f
+    this.geo.setDrawRange(0, Math.min(this.shown, Math.max(1, Math.floor(this.total * f))))
+  }
+
+  /** 明るい順に shown 個まで場所が届いた。 */
+  setShown(shown: number): void {
+    this.shown = shown
+    this.geo.getAttribute('aLocal').needsUpdate = true
+    this.setFraction(this.fraction)
   }
 
   update(time: number, dt: number, proj: number, dpr: number, gain: number): void {

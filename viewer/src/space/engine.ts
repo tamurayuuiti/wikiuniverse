@@ -15,7 +15,7 @@
 import * as THREE from 'three'
 import type { Article, Stop } from '@/data/api'
 import type { Atlas, Vec3 } from '@/data/atlas'
-import { fieldOf, galaxyOf, starPosition } from '@/data/atlas'
+import { fieldOf, galaxyOf, isPlaced, starPosition } from '@/data/atlas'
 import { stopsOf, useStore } from '@/state/store'
 import type { Hover, RouteScene, State } from '@/state/store'
 import { choose, deselect, openGalaxy, stepBack, visitStop } from '@/state/voyage'
@@ -112,6 +112,7 @@ export class Engine {
     if (!ctx) throw new Error('2D canvas を初期化できません')
     this.ctx = ctx
     this.stars = new Stars(atlas)
+    atlas.onPlaced?.(shown => this.stars.setShown(shown))
     this.glow = new Glow(this.renderer)
     this.scene.add(this.stars.points)
     this.camera.up.set(0, 0, 1)
@@ -145,6 +146,12 @@ export class Engine {
     if (s.scene === p.scene) return
     this.applyWeights()
     const sc = s.scene
+    if (sc.kind === 'route' && p.scene.kind === 'route' && sc.at === p.scene.at && sc.pick === p.scene.pick
+      && sc.plan !== p.scene.plan && sc.plan.options[0] === p.scene.plan.options[0]) {
+      // 同じ航路に、別の道が見つかって加わった。旅の途中なら眺めは変えない。
+      if (sc.at < 0 && sc.plan.options.length > p.scene.plan.options.length) this.fly(this.wholeRoute(sc))
+      return
+    }
     if (sc.kind !== 'article') this.sky = null
     if (sc.kind !== 'route') this.hop = false
     this.clearLinks()
@@ -480,7 +487,7 @@ export class Engine {
     // 近づくほど、名の知れていない記事まで名札を出す。
     const count = Math.min(names.length, Math.round(10 + (px / this.h) ** 2 * 260), 1600)
     for (let k = 0; k < count; k++) {
-      if (DATE.test(names[k])) continue
+      if (DATE.test(names[k]) || !isPlaced(this.atlas, g.start + k)) continue
       const p = this.project(starPosition(this.atlas, g.start + k, gal))
       if (p.depth <= 0 || p.x < 0 || p.x > this.w || p.y < 0 || p.y > this.h) continue
       const near = this.pxPer(p.depth)
@@ -721,6 +728,7 @@ export class Engine {
     for (const { i } of near.slice(0, 6)) {
       const g = atlas.galaxies[i]
       for (let k = 0; k < g.n; k++) {
+        if (!isPlaced(atlas, g.start + k)) continue
         const p = this.project(starPosition(atlas, g.start + k, i))
         if (p.depth <= 0) continue
         const d = Math.hypot(p.x - x, p.y - y)

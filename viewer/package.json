@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "build:site": "tsc -b && vite build --mode site --base ./ --outDir dist-site",
     "lint": "eslint .",
     "preview": "vite preview",
     "test:unit": "node --test \"tests/*.test.ts\""

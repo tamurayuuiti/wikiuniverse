@@ -1,0 +1,127 @@
+// tests/site.check.ts
+// 静的サイト用データの読み手(src/data/site/)を、サーバの答えと突き合わせる。
+//
+//   node tests/site.check.ts <data/site> <answers.json>
+//
+// answers.json は tests/test_site.py が query.Atlas の答えから作る。同じ良さの道や
+// 同点の記事が複数あるときは、どちらを選んでもよいものとして比べる。
+
+import assert from 'node:assert/strict'
+import { open, readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { inflate } from '../src/data/site/codec.ts'
+import { parseIndeg } from '../src/data/site/graph.ts'
+import { Library } from '../src/data/site/library.ts'
+
+const [site, file] = process.argv.slice(2)
+const head = JSON.parse(await readFile(join(site, 'site.json'), 'utf8'))
+const root = join(site, 'd', head.version)
+const answers = JSON.parse(await readFile(file, 'utf8'))
+
+const used = { asks: 0, bytes: 0 }
+const read = async (name, from, to) => {
+  if (from === undefined) return new Uint8Array(await readFile(join(root, name)))
+  used.asks++
+  used.bytes += to - from
+  const f = await open(join(root, name))
+  try {
+    const b = new Uint8Array(to - from)
+    await f.read(b, 0, to - from, from)
+    return b
+  } finally {
+    await f.close()
+  }
+}
+const universe = JSON.parse(await readFile(join(root, 'universe.json'), 'utf8'))
+const n = universe.meta.n_articles
+const indeg = parseIndeg(await inflate(await read('indeg.bin')), n)
+const cross = await inflate(await read('cross.bin'))
+const fresh = () => new Library(read, head, universe.galaxies.map(g => ({ ...g, macro: g.macro })), indeg, cross)
+const lib = fresh()
+const { router } = lib as unknown as { router: { cost(p: number[]): number; leaps(p: number[]): number } }
+
+const mid = xs => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)] ?? 0
+const report = (label, runs) => console.log(
+  `${label}: ${runs.length} 件一致 / 要求 中央 ${mid(runs.map(r => r.asks))} 最大 ${Math.max(0, ...runs.map(r => r.asks))}`
+  + ` / KB 中央 ${Math.round(mid(runs.map(r => r.bytes)) / 1e3)} 最大 ${Math.round(Math.max(0, ...runs.map(r => r.bytes)) / 1e3)}`
+  + ` / ms 中央 ${Math.round(mid(runs.map(r => r.ms)))} 最大 ${Math.round(Math.max(0, ...runs.map(r => r.ms)))}`)
+
+async function each(label, list, work) {
+  const runs: { asks: number; bytes: number; ms: number }[] = []
+  for (const x of list) {
+    const before = { ...used }
+    const t = performance.now()
+    await work(x, label)
+    runs.push({ asks: used.asks - before.asks, bytes: used.bytes - before.bytes, ms: performance.now() - t })
+  }
+  report(label, runs)
+}
+
+await each('検索', answers.search, async ([q, want]) => assert.deepEqual(await lib.search(q, 8), want, q))
+await each('別名', answers.lookup, async ([q, want]) => {
+  const got = await lib.lookup(q).then(b => b.id, () => null)
+  assert.equal(got, want, q)
+})
+await each('銀河の題名', answers.titles, async ([g, want]) => assert.deepEqual(await lib.titles(g), want))
+
+const place = r => JSON.stringify([r.id, r.title, r.galaxy, r.link, r.shared])
+await each('関連記事', answers.article, async want => {
+  const got = await lib.article(want.id)
+  const { related: a, web: x, ...rest } = got
+  const { related: b, web: y, ...rest2 } = want
+  assert.deepEqual(rest, rest2)
+  const score = new Map<number, number>(b.map(r => [r.id, r.score]))
+  const least = Math.min(...b.map(r => r.score))
+  assert.equal(a.length, b.length)
+  for (const [i, r] of a.entries()) {
+    assert.ok(Math.abs(r.score - b[i].score) < 0.0021, `${want.title}: 点数 ${r.score} と ${b[i].score}`)
+    // 末尾の同点は、どちらの記事が入ってもよい。
+    if (!score.has(r.id)) assert.ok(Math.abs(r.score - least) < 0.0021, `${want.title}: ${r.title}`)
+  }
+  const mine = a.map(place).sort()
+  if (a.every(r => score.has(r.id))) {
+    assert.deepEqual(mine, b.map(place).sort(), want.title)
+    const pairs = (rel, web) => web.map(p => p.map(k => rel[k].id).sort((s, t) => s - t).join()).sort()
+    assert.deepEqual(pairs(a, x), pairs(b, y))
+  }
+})
+
+const ids = o => o.stops.map(s => s.id)
+const better = { near: 0, same: 0 }
+const nearRuns: { asks: number; bytes: number; ms: number }[] = []
+await each('航路', answers.routes, async ([a, b, want]) => {
+  const partial: number[] = []
+  const got = await lib.routes(a, b, o => partial.push(o.length)).catch(e => {
+    if (want.length) throw e
+    return []
+  })
+  if (!want.length) return assert.equal(got.length, 0)
+  assert.deepEqual(partial, got.map((_, i) => i + 1))
+  const near = want.find(o => o.key === 'near')
+  const show = `${want[0].stops[0].title} → ${want[0].stops.at(-1).title}`
+  for (const key of ['short', 'alt1', 'alt2', 'quiet']) {
+    const g = got.find(o => o.key === key)
+    const w = want.find(o => o.key === key)
+    // 片方に無いのは、ほかの道と同じになって省かれた場合だけ。
+    if (!g || !w) {
+      const [one, others] = g ? [g, want] : [w, got]
+      if (one) assert.ok(others.some(o => ids(o).join() === ids(one).join()), `${show}: ${key}`)
+      continue
+    }
+    assert.equal(g.stops.length, w.stops.length, `${show}: ${key} の歩数`)
+    assert.ok(Math.abs(router.cost(ids(g)) - router.cost(ids(w))) < 1e-6, `${show}: ${key} の重み`)
+    if (ids(g).join() === ids(w).join()) assert.deepEqual(g, w)
+  }
+  const before = { ...used }
+  const t = performance.now()
+  const mine = await lib.near(a, b, got.map(ids))
+  nearRuns.push({ asks: used.asks - before.asks, bytes: used.bytes - before.bytes, ms: performance.now() - t })
+  const leaps = (o: { key: string }[]) => Math.min(...o.map(ids).filter(p => p.length > 2).map(p => router.leaps(p)))
+  const x = leaps(mine ? [...got, mine] : got)
+  const y = leaps(near ? [...want, near] : want)
+  assert.ok(!(x > y + 1e-6), `${show}: 話題をつたう道 ${x} > ${y}`)
+  if (mine) assert.equal(new Set(ids(mine)).size, mine.stops.length)
+  better[x < y - 1e-6 ? 'near' : 'same']++
+})
+report('話題をつたう道', nearRuns)
+console.log(`話題をつたう道: サーバと同じ良さ ${better.same} / サーバより良い ${better.near}`)
