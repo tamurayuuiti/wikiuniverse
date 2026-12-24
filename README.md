@@ -128,7 +128,7 @@ wikiuniverse/
 │   ├── test_atlas.py            # 公開面(出版・検索・関連・航路・HTTP・銀河団の配置)
 │   ├── test_site.py             # 静的サイト(書き出しと、ブラウザ側の読み手との照合)
 │   └── test_synthetic / test_paths / test_bodylinks / test_catlinks / test_subdivide
-├── viewer/                # React+TS+three ビューア
+├── viewer/                # React+TS+WebGL2 ビューア
 ├── notebooks/poc_colab.ipynb  # Colab 実行版 PoC ノートブック(閲覧用)
 └── results/SUMMARY.md     # ★ 評価レポート(最新状態・テーマ別)
 ```
@@ -544,8 +544,8 @@ LOCAL_SETUP.md §6)。ほかの場所へ置くときは、画面のビルドの�
 
 ### 設計の骨格
 
-- **1 回の描画命令で全部の星を描く**(`src/space/stars.ts`)。遠近で表現を切り替えず、1px 未満の星は
-  大きさの代わりに明るさを落とす。渦巻は絵ではなく、記事の座標そのもの(`wu/atlas/shape.py`)。
+- **間引かずに全部の星を描く**(`src/space/stars.ts`)。遠近で表現を切り替えず、1px 未満の星は
+  大きさの代わりに明るさを落とす。画面に掛からない銀河だけは、頂点の計算ごと省く。渦巻は絵ではなく、記事の座標そのもの(`wu/atlas/shape.py`)。
 - **白飛びさせない**(`src/space/glow.ts`): 光を足し合わせてから、天体写真と同じ asinh 曲線を
   明るさにだけ掛ける。密集した場所も分野の色のまま見える。
 - **線は普段描かない**。選んだ記事の実リンクと、星座・航路だけを描く。
@@ -558,8 +558,8 @@ LOCAL_SETUP.md §6)。ほかの場所へ置くときは、画面のビルドの�
   描くと、飛行中のコマ落ちの主因になる。一度だけ描いた画像を伸縮し、止まったら文字に戻す。
 - 重い環境では、解像度 → 暗い星の数の順に自動で落とす。間を空けたコマでは速さを測れないので、
   起動直後は約 1 秒続けて描いて見きわめる。
-- three のうち使わない部分(照明・影のシェーダ、VR など)は、ビルドのときに除く
-  (`viewer/vite.config.ts` の `slimThree`)。材質は自前のシェーダで書く。
+- WebGL2 を直接使う(`src/space/gl.ts`)。要るのは 5 つのシェーダと行列の計算だけなので、
+  3D のライブラリは入れない。
 
 構成: `src/data/`(公開面・API・要約の取得)/ `src/space/`(描画エンジン。React 非依存)/
 `src/state/`(状態と操作)/ `src/ui/`(検索・案内・凡例)。コメントは日本語・である調、型 import は

@@ -1,5 +1,5 @@
 // src/space/stars.ts
-// 全記事の星(1 回の描画命令で全点を描く)。
+// 全記事の星(画面に入る銀河の星を、1 回の命令でまとめて描く)。
 //
 // 責務:
 // - 星の頂点データ、銀河ごとの位置・色・濃さを持つ小さなテクスチャ、シェーダ
@@ -8,25 +8,29 @@
 // 注意:
 // - 遠くの星は 1px 未満になる。大きさを下限で止める代わりに明るさを落とし、
 //   「引いても寄っても同じ星空」に見えるようにする(LOD の切り替えが無い)。
-// - 描く順は明るい順。処理が追いつかない環境では、暗い星から数を減らせる。
+// - 画面に掛からない銀河は、頂点の計算ごと省く(掛かるものは 1 つも省かない)。
+// - 処理が追いつかない環境では、暗い星から数を減らせる。
+// - 光は足し合わせるだけなので、描く順は結果に関わらない。
 // - 色と明るさの圧縮は glow.ts が行う。ここでは光量をそのまま足し合わせる。
 
-import * as THREE from 'three'
 import type { Atlas } from '@/data/atlas'
 import { fieldOf } from '@/data/atlas'
+import type { Camera } from './camera'
+import { rgb, sway } from './color'
+import { brightest, ranges } from './cull'
+import { Program, dataTexture } from './gl'
+import type { GL } from './gl'
 
 const VERT = /* glsl */ `
-precision highp float;
-precision highp sampler2D;
-in vec3 aLocal;
-in float aGal;
+uniform mat4 viewMatrix;
+uniform mat4 projectionMatrix;
+in vec4 aStar;              // 銀河の中の位置 xyz + 銀河番号(/ 32767)
 in float aMag;
 uniform sampler2D uPlace;   // 中心 xyz + 半径
 uniform sampler2D uTint;    // 色 rgb + 星の間隔
 uniform sampler2D uWeight;  // 濃さ
 uniform float uProj;        // 距離 1 における世界 1 あたりの px
 uniform float uTime;
-uniform float uGain;
 uniform float uDpr;
 out vec3 vColor;
 out float vSoft;
@@ -34,6 +38,8 @@ out float vSoft;
 ivec2 cell(float g) { int i = int(g + 0.5); return ivec2(i & 63, i >> 6); }
 
 void main() {
+  vec3 aLocal = aStar.xyz;
+  float aGal = floor(aStar.w * 32767.0 + 0.5);
   ivec2 c = cell(aGal);
   vec4 place = texelFetch(uPlace, c, 0);
   vec4 own = texelFetch(uTint, c, 0);
@@ -53,7 +59,7 @@ void main() {
   // 間近の星は画面を覆うので、大きさに応じて面の明るさを落とす。
   light *= 1.0 / (1.0 + pow(size / (15.0 * uDpr), 1.5));
   float twinkle = 1.0 + 0.16 * fame * sin(uTime * 1.7 + aGal * 3.1 + aLocal.x * 91.0);
-  light *= smoothstep(0.02, 0.10, dist) * weight * twinkle * uGain;
+  light *= smoothstep(0.02, 0.10, dist) * weight * twinkle;
   // 明るい星ほど白に近づける(恒星らしい色の幅)。
   vColor = mix(tint, vec3(1.0, 0.97, 0.92), 0.10 + 0.55 * fame) * light;
   vSoft = smoothstep(2.5 * uDpr, 9.0 * uDpr, size);
@@ -62,7 +68,6 @@ void main() {
 }`
 
 const FRAG = /* glsl */ `
-precision highp float;
 in vec3 vColor;
 in float vSoft;
 out vec4 color;
@@ -75,87 +80,83 @@ void main() {
   color = vec4(vColor * mix(dot_, glow, vSoft), 1.0);
 }`
 
+/** 星がはみ出しうる幅(px)。シェーダの大きさの上限(46 × 2.4)の半分。 */
+const SPREAD = 56
+/** 銀河ごとの値を並べるテクスチャの幅(シェーダの cell と同じ)。 */
+const ROW = 64
+/** 一度に詰め替えて送る星の数。 */
+const BATCH = 1 << 16
+
 export class Stars {
-  readonly points: THREE.Points
-  private readonly mat: THREE.RawShaderMaterial
-  private readonly geo: THREE.BufferGeometry
+  private readonly atlas: Atlas
+  private readonly gl: GL
+  private readonly program: Program
+  private readonly multi: WEBGL_multi_draw | null
+  private readonly vao: WebGLVertexArrayObject
+  private readonly place: WebGLBuffer
+  private readonly bright: WebGLBuffer
+  private readonly placeTex: WebGLTexture
+  private readonly tintTex: WebGLTexture
+  private readonly weightTex: WebGLTexture
   private readonly weight: Float32Array<ArrayBuffer>
   private readonly goal: Float32Array
-  private readonly weightTex: THREE.DataTexture
-  private readonly textures: THREE.DataTexture[]
+  private readonly rows: number
+  private readonly firsts: Int32Array
+  private readonly lengths: Int32Array
+  private counts: Uint32Array
   private moving = true
-  private readonly total: number
   private shown: number
-  private fraction = 1
-  /** 全部の星の位置を GPU へ送り直す必要があるか。 */
-  private whole = true
+  private fraction: number
+  /** GPU へ送り直す星(銀河番号)。all は全部。 */
+  private readonly late = new Set<number>()
+  private all = true
 
-  constructor(a: Atlas) {
-    const n = a.mag.length
+  /** from を渡すと、濃さと描く数を引き継ぐ。 */
+  constructor(gl: GL, a: Atlas, from?: Stars) {
+    this.gl = gl
+    this.atlas = a
     const G = a.galaxies.length
-    this.total = n
-    this.shown = n
-    const gal = new Uint16Array(n)
-    a.galaxies.forEach((g, i) => gal.fill(i, g.start, g.start + g.n))
-    const geo = new THREE.BufferGeometry()
-    const local = new THREE.BufferAttribute(a.local, 3, true)
-    local.onUpload(() => {
-      this.whole = false
-    })
-    geo.setAttribute('aLocal', local)
-    geo.setAttribute('aGal', new THREE.BufferAttribute(gal, 1, false))
-    geo.setAttribute('aMag', new THREE.BufferAttribute(a.mag, 1, true))
-    geo.setIndex(new THREE.BufferAttribute(a.order, 1))
-    this.geo = geo
+    this.shown = from?.shown ?? a.mag.length
+    this.counts = from?.counts ?? brightest(a.galaxies, a.mag, a.order, this.shown)
+    this.fraction = from?.fraction ?? 1
+    this.firsts = new Int32Array(G)
+    this.lengths = new Int32Array(G)
+    this.program = new Program(gl, VERT, FRAG, ['aStar', 'aMag'])
+    this.multi = gl.getExtension('WEBGL_multi_draw')
 
-    const h = Math.max(1, Math.ceil(G / 64))
-    const place = new Float32Array(64 * h * 4)
-    const tint = new Float32Array(64 * h * 4)
-    this.weight = new Float32Array(64 * h)
-    this.goal = new Float32Array(64 * h).fill(1)
-    const c = new THREE.Color()
-    const hsl = { h: 0, s: 0, l: 0 }
+    this.vao = gl.createVertexArray()
+    gl.bindVertexArray(this.vao)
+    this.place = gl.createBuffer()
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.place)
+    gl.bufferData(gl.ARRAY_BUFFER, a.mag.length * 8, gl.DYNAMIC_DRAW)
+    gl.enableVertexAttribArray(0)
+    gl.vertexAttribPointer(0, 4, gl.SHORT, true, 8, 0)
+    this.bright = gl.createBuffer()
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.bright)
+    gl.bufferData(gl.ARRAY_BUFFER, a.mag, gl.STATIC_DRAW)
+    gl.enableVertexAttribArray(1)
+    gl.vertexAttribPointer(1, 1, gl.UNSIGNED_BYTE, true, 1, 0)
+    gl.bindVertexArray(null)
+
+    this.rows = Math.max(1, Math.ceil(G / ROW))
+    const place = new Float32Array(ROW * this.rows * 4)
+    const tint = new Float32Array(ROW * this.rows * 4)
+    this.weight = from?.weight ?? new Float32Array(ROW * this.rows)
+    this.goal = from?.goal ?? new Float32Array(ROW * this.rows).fill(1)
     a.galaxies.forEach((g, i) => {
       place.set([g.x, g.y, g.z, g.r], i * 4)
-      c.set(fieldOf(a, i).color).getHSL(hsl)
       // 同じ分野の中でも銀河ごとに少し色を振り、隣どうしを見分けやすくする。
       const v = Math.sin(i * 12.9898) * 0.5
-      c.setHSL((hsl.h + v * 0.055 + 1) % 1, hsl.s * (0.92 + v * 0.16), hsl.l * (1 + v * 0.18))
-      tint.set([c.r, c.g, c.b, Math.min(1.2, g.r / Math.sqrt(g.n))], i * 4)
+      tint.set([...sway(rgb(fieldOf(a, i).color), v), Math.min(1.2, g.r / Math.sqrt(g.n))], i * 4)
     })
-    const tex = (data: Float32Array<ArrayBuffer>, format: THREE.PixelFormat): THREE.DataTexture => {
-      const t = new THREE.DataTexture(data, 64, h, format, THREE.FloatType)
-      t.needsUpdate = true
+    const tex = (data: Float32Array<ArrayBuffer>, inner: number, format: number): WebGLTexture => {
+      const t = dataTexture(gl)
+      gl.texImage2D(gl.TEXTURE_2D, 0, inner, ROW, this.rows, 0, format, gl.FLOAT, data)
       return t
     }
-    this.weightTex = tex(this.weight, THREE.RedFormat)
-    const placeTex = tex(place, THREE.RGBAFormat)
-    const tintTex = tex(tint, THREE.RGBAFormat)
-    this.textures = [this.weightTex, placeTex, tintTex]
-
-    this.mat = new THREE.RawShaderMaterial({
-      glslVersion: THREE.GLSL3,
-      vertexShader: `uniform mat4 viewMatrix;\nuniform mat4 projectionMatrix;\n${VERT}`,
-      fragmentShader: FRAG,
-      uniforms: {
-        uPlace: { value: placeTex },
-        uTint: { value: tintTex },
-        uWeight: { value: this.weightTex },
-        uProj: { value: 1 },
-        uTime: { value: 0 },
-        uGain: { value: 1 },
-        uDpr: { value: 1 },
-      },
-      transparent: true,
-      depthTest: false,
-      depthWrite: false,
-      blending: THREE.CustomBlending,
-      blendEquation: THREE.AddEquation,
-      blendSrc: THREE.OneFactor,
-      blendDst: THREE.OneFactor,
-    })
-    this.points = new THREE.Points(geo, this.mat)
-    this.points.frustumCulled = false
+    this.placeTex = tex(place, gl.RGBA32F, gl.RGBA)
+    this.tintTex = tex(tint, gl.RGBA32F, gl.RGBA)
+    this.weightTex = tex(this.weight, gl.R32F, gl.RED)
   }
 
   /** 銀河ごとの濃さの目標値を決める。 */
@@ -166,34 +167,25 @@ export class Stars {
 
   /** 描く星の割合(暗い星から省く)。 */
   setFraction(f: number): void {
+    const { galaxies, mag, order } = this.atlas
     this.fraction = f
-    this.geo.setDrawRange(0, Math.min(this.shown, Math.max(1, Math.floor(this.total * f))))
+    this.counts = brightest(galaxies, mag, order, Math.min(this.shown, Math.max(1, Math.floor(mag.length * f))))
   }
 
   /** 明るい順に shown 個まで場所が届いた。 */
   setShown(shown: number): void {
     this.shown = shown
-    const local = this.geo.getAttribute('aLocal') as THREE.BufferAttribute
-    this.whole = true
-    local.clearUpdateRanges()
-    local.needsUpdate = true
+    this.all = true
     this.setFraction(this.fraction)
   }
 
-  /** 記事 start から n 個の位置が細かくなった。 */
-  refined(start: number, n: number): void {
-    const local = this.geo.getAttribute('aLocal') as THREE.BufferAttribute
-    if (!this.whole) local.addUpdateRange(start * 3, n * 3)
-    local.needsUpdate = true
+  /** 銀河 gal の位置が細かくなった。 */
+  refined(gal: number): void {
+    this.late.add(gal)
   }
 
   /** 濃さが変わっている途中なら true を返す。 */
-  update(time: number, dt: number, proj: number, dpr: number, gain: number): boolean {
-    const u = this.mat.uniforms
-    u.uTime.value = time
-    u.uProj.value = proj
-    u.uDpr.value = dpr
-    u.uGain.value = gain
+  update(dt: number): boolean {
     if (!this.moving) return false
     const k = 1 - Math.exp(-dt * 5)
     let rest = 0
@@ -203,13 +195,76 @@ export class Stars {
       rest = Math.max(rest, Math.abs(d))
     }
     if (rest < 1e-3) this.moving = false
-    this.weightTex.needsUpdate = true
+    const { gl } = this
+    gl.bindTexture(gl.TEXTURE_2D, this.weightTex)
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, ROW, this.rows, gl.RED, gl.FLOAT, this.weight)
     return this.moving
   }
 
+  /** 新しくなった星の位置を GPU へ送る。 */
+  private upload(): void {
+    if (!this.all && !this.late.size) return
+    const { gl, atlas: { galaxies, local } } = this
+    const pack = new Int16Array(BATCH * 4)
+    let from = 0
+    let n = 0
+    const send = (): void => {
+      if (n) gl.bufferSubData(gl.ARRAY_BUFFER, from * 8, pack, 0, n * 4)
+      from += n
+      n = 0
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.place)
+    for (const i of this.all ? galaxies.keys() : [...this.late].sort((a, b) => a - b)) {
+      const g = galaxies[i]
+      if (g.start !== from + n) {
+        send()
+        from = g.start
+      }
+      for (let id = g.start; id < g.start + g.n; id++) {
+        pack[n * 4] = local[id * 3]
+        pack[n * 4 + 1] = local[id * 3 + 1]
+        pack[n * 4 + 2] = local[id * 3 + 2]
+        pack[n * 4 + 3] = i
+        if (++n === BATCH) send()
+      }
+    }
+    send()
+    this.all = false
+    this.late.clear()
+  }
+
+  /** proj = 距離 1 における世界 1 あたりの px。 */
+  draw(camera: Camera, time: number, proj: number, dpr: number): void {
+    const { gl, program: p, firsts, lengths, atlas: { galaxies } } = this
+    this.upload()
+    const k = ranges(galaxies, this.counts, i => camera.sees(galaxies[i], SPREAD), firsts, lengths)
+    if (!k) return
+    p.use()
+    gl.uniformMatrix4fv(p.loc('viewMatrix'), false, camera.view)
+    gl.uniformMatrix4fv(p.loc('projectionMatrix'), false, camera.proj)
+    gl.uniform1f(p.loc('uProj'), proj)
+    gl.uniform1f(p.loc('uTime'), time)
+    gl.uniform1f(p.loc('uDpr'), dpr)
+    ;[['uPlace', this.placeTex], ['uTint', this.tintTex], ['uWeight', this.weightTex]].forEach(([name, tex], i) => {
+      gl.activeTexture(gl.TEXTURE0 + i)
+      gl.bindTexture(gl.TEXTURE_2D, tex as WebGLTexture)
+      gl.uniform1i(p.loc(name as string), i)
+    })
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindVertexArray(this.vao)
+    gl.enable(gl.BLEND)
+    gl.blendFunc(gl.ONE, gl.ONE)
+    if (this.multi) this.multi.multiDrawArraysWEBGL(gl.POINTS, firsts, 0, lengths, 0, k)
+    else for (let i = 0; i < k; i++) gl.drawArrays(gl.POINTS, firsts[i], lengths[i])
+    gl.disable(gl.BLEND)
+    gl.bindVertexArray(null)
+  }
+
   dispose(): void {
-    this.geo.dispose()
-    this.mat.dispose()
-    this.textures.forEach(t => t.dispose())
+    const { gl } = this
+    this.program.dispose()
+    gl.deleteVertexArray(this.vao)
+    for (const b of [this.place, this.bright]) gl.deleteBuffer(b)
+    for (const t of [this.placeTex, this.tintTex, this.weightTex]) gl.deleteTexture(t)
   }
 }

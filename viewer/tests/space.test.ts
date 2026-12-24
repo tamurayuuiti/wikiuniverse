@@ -4,7 +4,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { UNPLACED, byBrightness, decodeStars, galaxyOf, starPosition } from '../src/data/atlas.ts'
+import { Camera } from '../src/space/camera.ts'
+import { rgb, sway } from '../src/space/color.ts'
 import { arrange } from '../src/space/constellation.ts'
+import { brightest, ranges } from '../src/space/cull.ts'
 import { LIMIT, Rig, eyeOf, flightAt, planFlight } from '../src/space/rig.ts'
 
 const near = (a, b, tol = 1e-6) => assert.ok(Math.abs(a - b) <= tol, `${a} != ${b}`)
@@ -158,4 +161,79 @@ test('星座: 枠に収まり、重ならず、毎回同じ形になる', () => 
   }
   assert.deepEqual(arrange([], []), [])
   assert.equal(arrange([1], []).length, 1)
+})
+
+function shot(v, w = 1280, h = 800, dx = 0, dy = 0) {
+  const c = new Camera(46)
+  c.place(eyeOf(v), v.target, w, h, dx, dy, 0.1, 20000)
+  return c
+}
+
+test('カメラ: 注視点は、中央からずらした分だけ離れた所に映る', () => {
+  const v = view({ target: [30, -20, 5], yaw: 1.2 })
+  const p = shot(v).project(30, -20, 5)
+  near(p.x, 640)
+  near(p.y, 400)
+  near(p.depth, 100, 1e-9)
+  const q = shot(v, 1280, 800, 175, 80).project(30, -20, 5)
+  near(q.x, 640 - 175)
+  near(q.y, 400 - 80)
+  const up = shot(v).project(30, -20, 6)
+  assert.ok(up.y < p.y && Math.abs(up.x - p.x) < 1e-6, '宇宙の上は、画面の上')
+  assert.ok(shot(v).project(...eyeOf({ ...v, dist: 200 })).depth < 0, '後ろの点は奥行きが負')
+})
+
+test('カメラ: GPU に渡す行列は project と同じ点を指す', () => {
+  const c = shot(view({ yaw: 2.1, pitch: -0.7 }), 375, 812, 12, 146)
+  const mul = (m, a) => [0, 1, 2, 3].map(r => a.reduce((t, x, k) => t + m[k * 4 + r] * x, 0))
+  const [x, y, , w] = mul(c.proj, mul(c.view, [11, -7, 4, 1]))
+  const p = c.project(11, -7, 4)
+  near(((x / w + 1) * 375) / 2, p.x, 1e-6)
+  near(((1 - y / w) * 812) / 2, p.y, 1e-6)
+})
+
+test('見えない銀河だけを省く: 画面に映る点を持つ球は、必ず残る', () => {
+  let seed = 7
+  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647
+  let kept = 0
+  for (let k = 0; k < 400; k++) {
+    const c = shot(view({ yaw: rnd() * 6, pitch: rnd() * 2 - 1, dist: 5 + rnd() * 300 }), 1280, 800, 175 * rnd(), 140 * rnd())
+    const b = { x: rnd() * 400 - 200, y: rnd() * 400 - 200, z: rnd() * 100 - 50, r: rnd() * 40 }
+    const seen = c.sees(b, 56)
+    kept += seen
+    if (seen) continue
+    for (let i = 0; i < 200; i++) {
+      const [yaw, z] = [rnd() * 7, rnd() * 2 - 1]
+      const s = Math.sqrt(1 - z * z) * b.r
+      const p = c.project(b.x + s * Math.cos(yaw), b.y + s * Math.sin(yaw), b.z + z * b.r)
+      assert.ok(p.depth <= 0 || p.x < -56 || p.x > 1336 || p.y < -56 || p.y > 856)
+    }
+  }
+  assert.ok(kept > 50 && kept < 350, `残した球 ${kept}`)
+})
+
+test('描く範囲: 明るい方から数えた数を銀河ごとに分け、続く範囲はつなぐ', () => {
+  const galaxies = [{ start: 0, n: 3 }, { start: 3, n: 0 }, { start: 3, n: 4 }, { start: 7, n: 2 }]
+  const mag = new Uint8Array([9, 5, 5, 200, 5, 5, 1, 5, 0])
+  const order = byBrightness(mag)
+  for (let k = 0; k <= mag.length; k++) {
+    const want = galaxies.map(g => order.subarray(0, k).filter(id => id >= g.start && id < g.start + g.n).length)
+    assert.deepEqual([...brightest(galaxies, mag, order, k)], want, `先頭 ${k} 個`)
+  }
+  const [firsts, lengths] = [new Int32Array(4), new Int32Array(4)]
+  const run = (counts, seen) => {
+    const k = ranges(galaxies, Uint32Array.from(counts), seen, firsts, lengths)
+    return [...firsts.subarray(0, k)].map((f, i) => [f, lengths[i]])
+  }
+  assert.deepEqual(run([3, 0, 4, 2], () => true), [[0, 9]])
+  assert.deepEqual(run([3, 0, 4, 2], i => i !== 2), [[0, 3], [7, 2]])
+  assert.deepEqual(run([2, 0, 4, 2], () => true), [[0, 2], [3, 6]])
+  assert.deepEqual(run([3, 0, 4, 2], () => false), [])
+})
+
+test('色: 振らなければ元の色のまま、振っても範囲に収まる', () => {
+  for (const hex of ['#4f8cff', '#e0a040', '#808080', '#ffffff']) {
+    sway(rgb(hex), -0.0).forEach((x, i) => assert.ok(x >= 0 && x <= 1 && Math.abs(x - rgb(hex)[i]) < 0.06))
+    for (const v of [-0.5, 0.5]) sway(rgb(hex), v).forEach(x => assert.ok(x >= 0 && x <= 1))
+  }
 })
