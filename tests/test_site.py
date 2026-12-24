@@ -112,6 +112,10 @@ def answers(at, titles):
         words += [t, t[:2], t[i:i + 2], t.lower()]
     words = [w for w in dict.fromkeys(words) if naming.normalize(w)]
     pairs = [(int(a), int(b)) for a, b in rng.integers(0, N, (160, 2)) if a != b]
+    # 行き先が交差点(2 歩先の表に載らない記事)
+    cross = np.flatnonzero(at.cross & (at.indeg > 0))
+    starts = np.flatnonzero((at.indeg >= site.TWO_IN) & (at.outdeg >= site.TWO_OUT) & ~at.cross)
+    pairs += [(int(rng.choice(starts)), int(b)) for b in rng.choice(cross, 40)]
     return {
         "search": [[w, at.search(w, 8)] for w in words],
         "lookup": [[w, at.alias(w)] for w in words],

@@ -167,6 +167,7 @@ export class Router {
   private async shortcut(a: number, avoid: boolean, live: () => void): Promise<Bridge | null> {
     const { f, b: r, g } = this
     if (!avoid || f.depth !== 1) return null
+    if (r.depth === 0 && r.front.some(v => g.isCross(v))) return null   // 表に交差点は載っていない
     const toll = (w: Wave): number => {
       const tally = w.links.tally()
       return w.front.reduce((_, v) => tally(v), 0)
