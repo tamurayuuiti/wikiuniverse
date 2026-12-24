@@ -17,8 +17,8 @@
       final/        銀河/マクロ台帳                   製品(レイアウト + viewer の契約)
       layout/       レイアウト run 毎に 1 ディレクトリ 座標ステージの製品
         <run>/      銀河/マクロ/記事の座標 + meta + プレビュー
-      spatial/      出版されたビューア配信用          製品。HTTP 経由で消費される
-        tiles/      銀河毎のストリーミングタイル
+      atlas/        出版されたビューア公開面          製品(`wu serve` が配信する)
+        index/      検索・リンクの索引(mmap 用)      サーバだけが読む
       manifests/    ランナーの実行台帳                中間(追加専用。`wu run` 1 回毎に
                     1 JSON: ステージ・解決パラメータ・所要時間・バージョン・
                     git スタンプ。削除可能でデータに影響しない)
@@ -34,7 +34,7 @@
     intermediate parsed/, graph/, subsets/,        上流から機械的に再構築可能
                  local_prep/                       (local_prep は全レイアウト run の
                                                     共有: `layout_local --prep` で再構築)
-    product      community/, final/, layout/<run>/*.parquet, spatial/
+    product      community/, final/, layout/<run>/*.parquet, atlas/
     cache        *_checkpoint.json, layout/<run>/article_shards/,
                  layout/<run>/parallel_jobs/       自由に削除可能
 
@@ -71,7 +71,7 @@ def _load_active_layout_run() -> str:
     except FileNotFoundError:
         print(f"[paths][warn] {cfg} がありません(フォールバックを使用)",
               flush=True)
-    return "20261002_v16"
+    return "20261224_affinity"
 
 
 ACTIVE_LAYOUT_RUN = _load_active_layout_run()
@@ -99,8 +99,7 @@ class Dirs:
         self.community_full = self.community / "full"
         self.final = self.base / "final"
         self.layout = self.base / "layout"
-        self.spatial = self.base / "spatial"
-        self.tiles = self.spatial / "tiles"
+        self.atlas = self.base / "atlas"
         # 実行台帳(pipeline runner がステージ実行の来歴を記録する。中間生成物:
         # 削除自由・パイプラインの動作には影響しない)
         self.manifests = self.base / "manifests"

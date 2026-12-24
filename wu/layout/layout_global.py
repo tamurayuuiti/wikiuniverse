@@ -2,7 +2,7 @@
 #
 # 責務:
 # - 銀河カタログ(data/final/)から宇宙の空間配置を生成する:
-#   ①マクロ配置(3D 球パッキング + 重み付き FR + 球分離緩和)
+#   ①マクロ配置(規模補正した親和度による 3D 配置 + 球分離緩和)
 #   ②マクロ内銀河配置(連結=重み付き FR / 孤立・媒介=リンク先の重み付き重心 +
 #     隣接マクロ方向の決定的な円錐内散布 / 球緩和 + 無条件の包含クランプ)
 #   ③dust 遠方シェル ④品質指標(layout_meta.json の quality)⑤プレビュー出力。
@@ -38,9 +38,10 @@
 平面へ潰さない: リンク先の重み付き重心へ固定する(medium 銀河と同じ規則)。
 使えるペアが全く無い場合は決定的なフィボナッチ球スロットへ置く。
 
-  1. マクロ層: 実効マクロへの重み付き FR(macro_dim、既定 3 = 正準)が
-     macro_pairs から中心を決める; 半径 R_M ∝ sqrt(n_M)。macro_w_power は
-     FR 引力の重み温度 w^tau(tau=1 中立; tau>1 で強いリンクの近接を強調)。
+  1. マクロ層: 半径 R_M ∝ sqrt(n_M)。中心は macro_mode で決める:
+     affinity(正準)= 規模補正した親和度による配置(macro_affinity.py)/
+     fr(比較腕)= 生リンク数の重み付き FR(macro_dim / macro_z_squash /
+     macro_w_power はこの腕だけに効く)。
   2. マクロ間緩和 + 拡大ループ(native overlap <= 2% まで)。
   3. 銀河層: マクロ内の連結(リンクを持つ)銀河への重み付き FR(dim 3);
      半径 r_g = max(pack * R_M * sqrt(n_g/n_M), r_spacing * n_g^(1/3));
@@ -86,6 +87,7 @@ import numpy as np
 
 from ..dumpio import now_iso as _now, write_json  # noqa: E402,F401
 from ..paths import ACTIVE_LAYOUT_RUN, Dirs  # noqa: E402
+from . import macro_affinity  # noqa: E402
 
 R_TOTAL = 1000.0  # canvas scale: disk areas sum to pi*R_TOTAL^2
 # galaxy_flat_* 品質指標のドメイン: この成員数以上のマクロだけが対象。
@@ -563,12 +565,16 @@ def main(a):
     m_edges = list(zip(me_a[ok].tolist(), me_b[ok].tolist()))
     del me_a, me_b
     m_w = np.asarray(mp["w"], np.float64)[ok]
-    m_coords = fr_layout(len(eff_m), m_edges, m_w, a.macro_dim, a.seed,
-                         w_power=a.macro_w_power)
-    if a.macro_dim == 3 and a.macro_z_squash != 1.0:
-        m_coords[:, 2] *= a.macro_z_squash
     R_m = R_TOTAL * np.sqrt(n_art_m[eff_m] / max(1, n_art_m.sum()))
-    m_centers = m_coords * (R_TOTAL * 1.6)
+    m_aff = macro_affinity.affinity(len(eff_m), m_edges, m_w)
+    if a.macro_mode == "affinity":
+        m_centers = macro_affinity.place(R_m, m_aff, a.seed)
+    else:
+        m_coords = fr_layout(len(eff_m), m_edges, m_w, a.macro_dim, a.seed,
+                             w_power=a.macro_w_power)
+        if a.macro_dim == 3 and a.macro_z_squash != 1.0:
+            m_coords[:, 2] *= a.macro_z_squash
+        m_centers = m_coords * (R_TOTAL * 1.6)
     native_overlap = (sphere_overlap_fraction if a.macro_dim == 3
                       else disk_overlap_fraction)
     m_centers = relax_disks(m_centers, R_m, iters=250)
@@ -805,6 +811,9 @@ def main(a):
     adj_recall = round(adj["recall"], 5) if adj["recall"] is not None else None
     adj_spear = round(adj["spearman"], 5) if adj["spearman"] is not None else None
 
+    aff_recall = macro_affinity.affinity_recall(m_centers, R_m, m_aff, k=5)
+    aff_recall = round(aff_recall, 5) if aff_recall is not None else None
+
     # ---------- 5. outputs ----------
     zcol = g_centers[:, 2]
     pq.write_table(pa.table({
@@ -836,7 +845,7 @@ def main(a):
             "pairs_source": a.pairs, "galaxy_tag": a.galaxy_tag,
             "n_galaxies": G, "n_macros_effective": int(len(eff_m)),
             "n_dust_shell": int(len(dust_idx)), "R_TOTAL": R_TOTAL,
-            "mode": {"macro_dim": a.macro_dim, "macro_z_squash": a.macro_z_squash,
+            "mode": {"macro_mode": a.macro_mode, "macro_dim": a.macro_dim, "macro_z_squash": a.macro_z_squash,
                      "canonical": a.macro_dim == 3 and a.macro_z_squash == 1.0,
                      "note": ("canonical policy: full 3D, macro-dim 3 "
                               "unsquashed, sphere-relaxed galaxies, NO baked lens "
@@ -857,13 +866,15 @@ def main(a):
                         "galaxy_flat_p90": flat_p90,
                         "galaxy_flat_n_macros": len(flats),
                         "galaxy_flat_domain_min": FLAT_MIN_MEMBERS,
+                        "macro_affinity_recall_top5": aff_recall,
                         "macro_adj_recall_top5": adj_recall,
                         "macro_adj_spearman": adj_spear},
             "secs": round(time.time() - t0, 1)}
     print(f"[layout] quality: macro_overlap={macro_overlap:.4f} "
           f"galaxy_spill={spill_frac:.4f} ({int(spill.sum())}) "
           f"gal_overlap={galaxy_overlap:.4f} "
-          f"flat_mean={flat_mean} adj_recall5={adj_recall} adj_spear={adj_spear}")
+          f"flat_mean={flat_mean} affinity_recall5={aff_recall} "
+          f"adj_recall5={adj_recall} adj_spear={adj_spear}")
     write_json(os.path.join(out_dir, "layout_meta.json"), meta)
 
     # ---------- 6. preview: multi-view PNG + interactive HTML ----------

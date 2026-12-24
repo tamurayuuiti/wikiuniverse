@@ -281,7 +281,7 @@ modularity(igraph, geo100k): res0.5=**0.649** / res1.0=0.578 / res2.0=0.512(mixe
 (カンマ区切りの代表記事 top3)の**先頭 1 件を 16 文字で切ったもの**
 (空ならビューア側で `銀河団<id+1>`)。これに加え、**手動オーバーライド**
 `data/final/macro_label_overrides.json`(`{"macros":[{"macro_id":N,"label":"..."}]}`、
-空 label は無視)を `export_viewer_tiles.py` が出版時に優先適用する。
+空 label は無視)を publish ステージが出版時に優先適用する。
 編集用テンプレート(マクロごとのサイズ・既定ラベル・所属銀河名 top5 付き)は
 `python -m wu run audit_names --base data --set audit_names.dump_macro_labels=true` が
 `final/macro_label_overrides.template.json` に出力する(実効マクロのみ・サイズ降順)。
@@ -307,7 +307,7 @@ jawiki には**主題別の保守カテゴリ** `Category:〜のスタブ`(例: 
 これらは「スタブだけの銀河」ではなく**実主題の銀河**(例: 「神道関連のスタブ項目」
 share 0.450、代表記事 神社/神道/日本書紀 = 実質「神道」銀河)なので、単純ブラックリスト
 (rep フォールバック)ではなく**語幹正規化**を採用している(→ §7.1 の 1、
-`build_galaxy_catalog.py` の `_stem_name`): 保守サフィックスを落とした主題語幹を名前にする
+`wu/community/catalog.py` の `_stem_name`): 保守サフィックスを落とした主題語幹を名前にする
 (「神道関連のスタブ項目」→「神道」、「野球に関する記事」→「野球」)。
 rep フォールバックを採らない理由: 巨大銀河の代表記事はハブ記事汚染が強く
 (「YouTube等」「日本等」「北海道等」「学名等」)、名前の品質がむしろ劣化する。
@@ -315,28 +315,39 @@ rep フォールバックを採らない理由: 巨大銀河の代表記事は�
 **据え置き**(情報量があり主題名として妥当): 年・元号系の rep 名(「2007年等」等 33 銀河。
 display_class=medium で表示は格下げ済み)、識別子系ハブ銀河(「デジタルオブジェクト識別子等」
 = 典拠ハブの正直な名前)。極小の保守名(曖昧さ回避 rep 6 銀河 8 記事、存命人物バックログ
-5 銀河 5 記事)は実害がないため対象外。**銀河名の一意性制約は無い**
-(例: 「地理座標系の一覧」が複数銀河に付きうる。識別は galaxy_id と位置で行う)。
+5 銀河 5 記事)は実害がないため対象外。台帳の銀河名に一意性制約は無い。出版時に、同名の銀河へ代表記事を
+添えて区別する(「戦国武将(武田氏)」。`wu/atlas/naming.py`。重複 359 → 1)。
 
 保守ラベル混入の再計測は `python -m wu run audit_names --base data`
 (語幹正規化後、スタブ系のヒットは **0 件が期待値**。残存があれば `_stem_name` の
 `MAINT_SUFFIX_RE` がカバーしていないパターン)。名前だけを変えたい場合は
-`build_galaxy_catalog.py` → `export_viewer_tiles.py` の再実行で足り、
+`python -m wu run catalog publish --force` で足り、
 **再 Leiden・再レイアウトは不要**。
 
 ---
 
 ## 8. 銀河カタログと座標レイアウト(データ契約と公開面)
 
-**銀河カタログ(`data/final/`、build_galaxy_catalog.py)**: galaxies=**1,971**(dust 436 / named 1,769)、macros=499(実効 **63** + dust)、galaxy_pairs=**408,734** 組(topK 30,000)、macro_pairs=**1,118**。**containment_violations=0**(銀河→マクロの厳密包含ツリー確認)。**macro_pairs 重み合計 29,855,565 が res1 マクロの cross エッジ実測と完全一致** = 集約パイプラインの自己整合 OK。display_class(galaxy/medium/dust)で媒介銀河(§7)を特別描画対象に分類。合成 E2E テスト(tests/test_catalog.py)で包含 0 違反・ペア集約の整合・タイル往復を検証済み。
+**銀河カタログ(`data/final/`、catalog ステージ)**: galaxies=**1,971**(dust 436 / named 1,769)、macros=499(実効 **63** + dust)、galaxy_pairs=**408,734** 組(topK 30,000)、macro_pairs=**1,118**。**containment_violations=0**(銀河→マクロの厳密包含ツリー確認)。**macro_pairs 重み合計 29,855,565 が res1 マクロの cross エッジ実測と完全一致** = 集約パイプラインの自己整合 OK。display_class(galaxy/medium/dust)で媒介銀河(§7)を特別描画対象に分類。合成 E2E テスト(tests/test_catalog.py)で包含 0 違反・ペア集約の整合・リンク往復を検証済み。
 
-**グローバルレイアウト(layout_global.py、正準方針 = 完全 3D)**: ①マクロ配置 = 3D 球パッキング(macro_pairs 重み付き FR + 球分離緩和)→ ②マクロ内銀河の 3D 配置(連結銀河 = 重み付き FR、孤立・媒介銀河 = リンク先の重み付き重心 + 隣接マクロ方向の円錐内散布、球緩和 + 無条件の包含クランプ)→ ③dust 遠方シェル。計算 **~1 秒**(1,971 銀河 + 63 マクロ)。地図風ビューはレイアウトではなく**視点側 z 圧縮**(プレビュー HTML のスライダー)で実現する。
+**グローバルレイアウト(layout_global.py、正準方針 = 完全 3D)**: ①マクロ配置 = 規模補正した親和度に基づく 3D 配置 + 球分離緩和 → ②マクロ内銀河の 3D 配置(連結銀河 = 重み付き FR、孤立・媒介銀河 = リンク先の重み付き重心 + 隣接マクロ方向の円錐内散布、球緩和 + 無条件の包含クランプ)→ ③dust 遠方シェル。計算 **~5 秒**(1,971 銀河 + 63 マクロ)。地図風ビューはレイアウトではなく**視点側 z 圧縮**(プレビュー HTML のスライダー)で実現する。
 
-**正典 run(`configs/publish.json` の `ACTIVE_LAYOUT_RUN` = `20261002_v16`)の品質**(`layout_meta.json`): macro_native_overlap_frac **0.0** / galaxy_spill_count **0**(包含クランプの無条件適用 + 体積キャップによる構造保証。はみ出し発生時は `galaxy_spill_ids` に gid が記録される)/ macro_proj_overlap(射影重なり)= top_z 0.359 / side_x 0.473 / random_mean 0.337。射影重なりが高いことは「3D 配置を 2D に潰すと必ず重なる」= 3D 正準・視点側圧縮方針の根拠。spill の文脈・マクロ毎の平坦度(同成員数の等方ベースライン対比付き)は `python -m wu run audit_layout`(読み取り専用)で計測する。
+**正典 run(`configs/publish.json` の `ACTIVE_LAYOUT_RUN` = `20261224_affinity`)の品質**(`layout_meta.json`)。旧正典 `20261002_v16` は生リンク数の FR 配置:
+
+| 指標 | 20261002_v16 | 20261224_affinity |
+|---|---|---|
+| 親和度上位 5 が近い 5 個に入る割合(`macro_affinity_recall_top5`、表面距離) | 0.17 | **0.353** |
+| 生リンク数の上位 5 が近い割合(`macro_adj_recall_top5`、中心距離) | 0.13 | 0.06 |
+| 生リンク数と距離の順位相関(`macro_adj_spearman`) | −0.560 | −0.085 |
+| 銀河団の重なり / 銀河のはみ出し | 0 / 0 | 0 / 0 |
+| 銀河どうしの重なり(`galaxy_overlap_frac`) | 0.021 | 0.031 |
+| 射影重なり(ランダム視点の平均) | 0.337 | 0.432 |
+
+生リンク数の指標が下がるのは、その指標が「最大の銀河団に近いほど良い」と評価するためで、意図した結果。spill の文脈・マクロ毎の平坦度は `python -m wu run audit_layout`(読み取り専用)で計測する。
 
 **銀河内記事座標(layout_local.py / run_local_parallel.py)**: 銀河ごとに完全独立なジョブ(並列フルラン **~5 分**: タグ共有の事前計算 + 最長ジョブ優先の分割 + 大銀河のマルチレベル FR 初期化。座標はジョブ割当に依存せずビット一致)。力モデル = igraph FR(3D)の形状 + セクタアンカーバネ(記事は優勢隣接銀河の方向へ。2 位隣接のブレンド付き、強さ = 確信度)+ rank 成層(外部次数の銀河内分位で半径目標、内部ハブはコアへ)+ 弾性 prior + ボール内クランプ、FR 正規化はロバスト(重心引き算 + p98 スケール)。§6.3 の「アンカー制約付きレイアウト単位」の実装そのもの。
 
-**出版(export_viewer_tiles.py → `data/spatial/`)**: bootstrap.json(宇宙+銀河ビューの一括 fetch)+ tiles/gal_XXXXXX.bin|.json(ズームした銀河のみ on-demand fetch)。URL 契約は run 名と無縁に固定で、出版元 run は bootstrap.json の `meta.layout_run` に記録される。
+**出版(`wu/atlas/build.py` → `data/atlas/`)**: universe.json(台帳)+ stars.bin(全記事の位置と明るさ、10.6MB)+ index/(検索・リンクの索引。サーバ専用)。出版時に銀河の形を整える(300 記事以上は渦巻、媒介銀河は楕円、小銀河は不規則)。角度と半径の順序は元の座標から引き継ぐが、近傍 10 件の保持率は **0.331** で、銀河内の細かな位置関係は見た目のために変わっている。記事どうしの正確な近さは、リンクから計算する関連記事(星座)で示す。
 
 ---
 
@@ -387,9 +398,9 @@ display_class=medium で表示は格下げ済み)、識別子系ハブ銀河(「
 | subdivide(銀河 1,535) | 同上 | 135 秒 |
 | body-edges(XML 4.7GB) | 同上 | 826 秒 |
 | categories(176MB) | 同上 | 67 秒 |
-| build_galaxy_catalog / layout_global | 同上 | 秒級 / ~1 秒 |
+| catalog / layout_global | 同上 | 秒級 / ~5 秒 |
 | 銀河内記事座標(全 1,971 銀河、並列ランチャ) | 同上 | **~5 分**(jobs=CPU 数。事前計算共有+LPT 分割+マルチレベル FR による 12.9× 高速化後) |
-| publish(spatial/ への出版、1,971 タイル) | 同上 | ~25–32 秒 |
+| publish(atlas/ への出版、全 1,516,326 記事) | ローカル | ~12–16 秒 |
 
 ---
 
@@ -400,4 +411,4 @@ display_class=medium で表示は格下げ済み)、識別子系ハブ銀河(「
 - BFS サブセット抽出は out-link 方向のみ(バックリンク BFS は未実装)。`idwin`(ID 窓)サブセットは構造評価に使用禁止(対照実験用)。
 - エッジの重複(相互リンク)は無向一意化して評価。有向性の扱い(引用方向の意味)は未検討。
 - **未検証**: ①METIS 系アルゴリズムとの比較 ②CPM 目的関数の一括適用(解像度限界なしの代替) ③有向/重み付き版コミュニティ検出 ④カテゴリ駆動の銀河再定義(リンク分割とのハイブリッド)。
-- **次の実装課題**: 座標計算(レイアウト)の品質改良 — マクロ配置・銀河内記事配置の両面。ビューア側の連続 LOD/タイル本設計・記事検索。
+- **次の実装課題**: 座標計算(レイアウト)の品質改良 — マクロ配置・銀河内記事配置の両面。銀河内の形づくりと近傍保持の両立(§8)。

@@ -1,133 +1,80 @@
 // src/state/store.ts
-// Zustand ストア: v6 連続宇宙の表示コンテキスト(選択・パネル・トグル・stats)。
-//
-// 責務:
-// - 選択(selection: none/galaxy/article)と hover の保持
-// - パネル表示モデル(kind: overview/loading/galaxy/article)
-// - 表示トグル・z スライダ・ズーム帯ラベル・潜入フォーカス読み取り値・ジャンプ要求
+// 画面の状態(React と描画エンジンの共有点)。
 //
 // 注意:
-// - 段階(stage)/離散 focus モードは存在しない。zoomLabel と focusInfo は
-//   連続幾何(focus.ts)由来の表示専用読み取り値。
-// - jumpRequest は検索など UI 起点の fly-to 要求(core が購読して消費)。
+// - 書き換えは state/voyage.ts の操作からだけ行う(hover・started・playing は
+//   エンジンも、読み込みの進み具合は App も書く)。エンジンは scene の変化を購読して動く。
 
 import { create } from 'zustand'
+import type { Article, Brief, Plan, Stop } from '@/data/api'
+import type { Atlas } from '@/data/atlas'
 
-// 選択コンテキスト。
-export type Selection =
-  | { kind: 'none' }
-  | { kind: 'galaxy'; gid: number }
-  | { kind: 'article'; gid: number; local: number }
-
-// hover 情報。
-export interface HoverInfo {
-  kind: 'galaxy' | 'macro' | 'article'
-  gid: number
-  local?: number
-  title: string
-  x: number
-  y: number
-  info?: string
+/** 航路の眺め。at = いまいる駅(-1 は、出発前に全体を眺めているところ)。 */
+export interface RouteScene {
+  kind: 'route'
+  plan: Plan
+  pick: number
+  at: number
 }
 
-// パネル表示モデル。
-export type PanelModel =
-  | { kind: 'overview'; galaxies: number; macros: number }
-  | { kind: 'loading'; label: string }
-  | {
-      kind: 'galaxy'
-      gid: number
-      title: string
-      macroTitle: string
-      n: number
-      nCross: number
-      displayClass: string
-      hubTitles: { local: number; title: string }[]
-    }
-  | {
-      kind: 'article'
-      gid: number
-      local: number
-      galaxyTitle: string
-      title: string
-      deg: number
-      crossTargets: { gid: number; title: string }[]
-      macroTitle?: string
-    }
+export type Scene =
+  | { kind: 'universe'; stay?: boolean } // stay = 視点を動かさずに選択だけ外した
+  | { kind: 'galaxy'; gal: number }
+  | { kind: 'article'; article: Article }
+  | RouteScene
 
-// 表示トグル。
-export interface Toggles {
-  stars: boolean
-  edges: boolean
-  cross: boolean
-  labels: boolean
+export type Hover =
+  | { kind: 'star'; id: number; gal: number; title: string | null; x: number; y: number }
+  | { kind: 'galaxy'; gal: number; x: number; y: number }
+  | { kind: 'node'; index: number; x: number; y: number }
+  | { kind: 'stop'; index: number; x: number; y: number }
+
+/** 2 つの主軸: 星図(眺める・さがす)と航路(2 つの記事をつなぐ)。 */
+export type Mode = 'map' | 'route'
+
+export interface State {
+  atlas: Atlas | null
+  progress: number
+  fatal: string | null
+  mode: Mode
+  scene: Scene
+  /** 直前までに訪れた記事(古い順)。 */
+  trail: Brief[]
+  hover: Hover | null
+  /** 表示する分野。空ならすべて。 */
+  fields: ReadonlySet<number>
+  /** 航路の両端。両方そろうと航路を引く。 */
+  from: Brief | null
+  to: Brief | null
+  /** 最後に見ていた航路(星図へ寄り道しても戻れるように)。 */
+  last: RouteScene | null
+  /** 案内で指している、別の道。 */
+  preview: number | null
+  playing: boolean
+  busy: boolean
+  notice: string | null
+  started: boolean
+  bare: boolean
 }
 
-// 潜入フォーカスの読み取り値(HUD 表示用)。
-export interface FocusInfo {
-  /** 潜入中の実体種別。 */
-  kind: 'macro' | 'galaxy'
-  /** 実体名。 */
-  label: string
-  /** 潜入重み(0..1)。 */
-  w: number
-}
-
-// パフォーマンス統計。
-export interface Stats {
-  fps: number
-  emerged: number
-  tiles: number
-  zK: number
-  viewWidthU?: number
-}
-
-// ストアの状態。
-export interface ViewerState {
-  ready: boolean
-  selection: Selection
-  hover: HoverInfo | null
-  panel: PanelModel
-  toggles: Toggles
-  zSquash: number
-  zoomLabel: string
-  focusInfo: FocusInfo | null
-  jumpRequest: { pos: [number, number, number]; dist: number; seq: number } | null
-  /** UI 起点の記事選択要求(core が購読し fly-to + ego + パネルを一括駆動する)。 */
-  selectRequest: { gid: number; local: number; seq: number } | null
-  stats: Stats
-}
-
-// ストアの状態とアクション。
-interface ViewerActions {
-  setHover: (h: HoverInfo | null) => void
-  setPanel: (p: PanelModel) => void
-  setToggle: (k: keyof Toggles, v: boolean) => void
-  setZSquash: (k: number) => void
-  requestJump: (pos: [number, number, number], dist: number) => void
-  requestSelectArticle: (gid: number, local: number) => void
-}
-
-let jumpSeq = 0
-let selectSeq = 0
-
-// アプリ全体のストア。
-export const useStore = create<ViewerState & ViewerActions>((set, get) => ({
-  ready: false,
-  selection: { kind: 'none' },
+export const useStore = create<State>()(() => ({
+  atlas: null,
+  progress: 0,
+  fatal: null,
+  mode: 'map',
+  scene: { kind: 'universe' },
+  trail: [],
   hover: null,
-  panel: { kind: 'overview', galaxies: 0, macros: 0 },
-  toggles: { stars: true, edges: true, cross: true, labels: true },
-  zSquash: 1,
-  zoomLabel: 'universe',
-  focusInfo: null,
-  jumpRequest: null,
-  selectRequest: null,
-  stats: { fps: 0, emerged: 0, tiles: 0, zK: 1 },
-  setHover: (h) => set({ hover: h }),
-  setPanel: (p) => set({ panel: p }),
-  setToggle: (k, v) => set({ toggles: { ...get().toggles, [k]: v } }),
-  setZSquash: (k) => set({ zSquash: k }),
-  requestJump: (pos, dist) => set({ jumpRequest: { pos, dist, seq: ++jumpSeq } }),
-  requestSelectArticle: (gid, local) => set({ selectRequest: { gid, local, seq: ++selectSeq } }),
+  fields: new Set<number>(),
+  from: null,
+  to: null,
+  last: null,
+  preview: null,
+  playing: false,
+  busy: false,
+  notice: null,
+  started: false,
+  bare: false,
 }))
+
+export const stopsOf = (r: RouteScene): Stop[] => r.plan.options[r.pick].stops

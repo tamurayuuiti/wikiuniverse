@@ -9,7 +9,7 @@
 
 """座標レイアウト run(data/layout/<run>/)の監査 - 読み取り専用・再計算なし。
 
-audit_tiles / audit_names と並ぶ読み取り専用監査。layout_global.py は
+audit_atlas / audit_names と並ぶ読み取り専用監査。layout_global.py は
 layout_meta.json へ品質の「数値」を記録するが文脈は記録しない。本スクリプトは
 公開済み parquet だけから「どの銀河が、どんな環境で」に答える:
 

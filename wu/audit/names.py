@@ -1,13 +1,13 @@
 # wu/audit/names.py — 銀河/銀河団の命名監査(読み取り専用・再計算なし)
 #
-# 責務: build_galaxy_catalog が実際に決めた名前(name_source 分布・保守ラベル残存・
+# 責務: wu run catalog が実際に決めた名前(name_source 分布・保守ラベル残存・
 #   上位銀河の名前)と、ビューアに出る銀河団ラベル(既定導出 + オーバーライド)を報告する。
 #   --dump-macro-labels で編集可能なオーバーライド表のテンプレートを出力する。
 # 注意: 正準実行は python -m wu run audit_names(読み取り専用・再計算なし)。
 
 """Audit galaxy/macro naming in data/final/ — read-only, no recompute.
 
-`build_galaxy_catalog.py` decides every display name. This script reports what
+`wu run catalog` decides every display name. This script reports what
 it actually decided, so naming policy can be tuned against real numbers:
 
   - name_source distribution (category / rep / none) per display_class
@@ -22,7 +22,7 @@ Why "XXのスタブ" shows up: jawiki has topic-specific maintenance categories
 `すべてのスタブ記事` is huge and is dropped by purity's `--max-cat-freq`
 (default 20000), but a topic stub category with a few hundred–few thousand
 members survives the frequency filter and can win the tf-idf naming score.
-Countermeasure (implemented): build_galaxy_catalog.py stem-normalizes such
+Countermeasure (implemented): `wu run catalog` stem-normalizes such
 names ("シングル関連のスタブ項目" -> "シングル", name_source=category_stem),
 so stub-suffixed names should no longer appear after a catalog rebuild; if
 they do, the pattern is not covered by MAINT_SUFFIX_RE there.
@@ -30,7 +30,7 @@ they do, the pattern is not covered by MAINT_SUFFIX_RE there.
 Macro (galaxy-cluster) labels default to macros.rep_titles[0][:16] and can be
 hand-curated via data/final/macro_label_overrides.json. `--dump-macro-labels`
 writes an editable template (macro size, default label, top member galaxy
-names) to data/final/macro_label_overrides.template.json; export_viewer_tiles.py
+names) to data/final/macro_label_overrides.template.json; `wu run publish`
 applies non-empty labels from macro_label_overrides.json at publish time.
 
 Usage:
@@ -106,9 +106,9 @@ def main(a) -> int:
         sample = ", ".join(names[i] for i in sorted(hits, key=lambda i: -nart[i])[:4])
         print(f"  {label:10s}: {len(hits):5,d} 銀河 / {arts:9,d} 記事   例: {sample}")
     print(f"  (重複計上あり: 1 銀河が複数パターンに該当しうる)")
-    print(f"  → スタブ/一覧系は build_galaxy_catalog.py の語幹正規化(name_source=category_stem)")
+    print(f"  → スタブ/一覧系は `wu run catalog` の語幹正規化(name_source=category_stem)")
     print(f"    適用済みのはず。残存があれば正規化対象外パターンなので NAME_BLACKLIST への")
-    print(f"    追加を検討し、build_galaxy_catalog.py → export_viewer_tiles.py を再実行")
+    print(f"    追加を検討し、`wu run catalog` → `wu run publish` を再実行")
     print(f"    (再 Leiden/再レイアウト不要)。")
 
     # 大きい銀河ほど名前が重要: サイズ降順で確認
@@ -129,7 +129,7 @@ def main(a) -> int:
         mdust = [bool(x) for x in mac.get("is_dust", [False] * M)]
         eff = [i for i in range(M) if not mdust[i] and mn[i] > 1]
 
-        # export_viewer_tiles.py が出版時に適用するオーバーライド(同一形式を読む)
+        # `wu run publish` が出版時に適用するオーバーライド(同一形式を読む)
         ovr = {}
         ovr_path = os.path.join(str(dirs.final), "macro_label_overrides.json")
         if os.path.exists(ovr_path):
@@ -162,7 +162,7 @@ def main(a) -> int:
                     by_macro.setdefault(int(gal["macro_id"][i]), []).append((nart[i], names[i]))
             tmpl = {"_comment": "マクロラベルのオーバーライド。label を編集して "
                                  "data/final/macro_label_overrides.json として保存 → "
-                                 "export_viewer_tiles.py を再実行すると出版に反映される。"
+                                 "`wu run publish` を再実行すると出版に反映される。"
                                  "_ で始まるキーと空 label は無視される。",
                     "macros": []}
             for i in sorted(eff, key=lambda i: -mn[i]):

@@ -30,7 +30,8 @@ wikiuniverse/
 ├── requirements.txt        # Python 依存(検証バージョン準拠)
 ├── configs/                # 設定(追跡ファイル = 単一の真実源)
 │   ├── canonical.json      #   正式パイプラインの正準パラメータ
-│   └── publish.json        #   出版中の正典座標 run(ACTIVE_LAYOUT_RUN の真実源)
+│   ├── publish.json        #   出版中の正典座標 run(ACTIVE_LAYOUT_RUN の真実源)
+│   └── fields.json         #   分野(銀河団 → 11 分野)と色
 ├── wu/                     # 本体パッケージ(純 Python)
 │   ├── paths.py            #   ★ データ配置の単一の真実源(Dirs)
 │   ├── pipeline/           #   パイプライン基盤(成果物契約/ステージ宣言/設定/ランナー)
@@ -41,15 +42,15 @@ wikiuniverse/
 │   ├── catparse.py         #   categorylinks → 記事×カテゴリ対(categories)
 │   ├── buildedges.py       #   pagelinks → 解決済みエッジ(チェックポイント resume 可)
 │   ├── stats.py            #   全グラフ次数統計・ハブ top
-│   ├── publish.py          #   Viewer 公開面の生成(spatial/、SCHEMA_VERSION 付き)
+│   ├── atlas/              #   ビューア公開面(出版・検索・関連・航路・配信サーバ)
 │   ├── community/          #   コミュニティ検出+カタログ本体(fullgraph/analysis/purity/catalog)
 │   ├── layout/             #   座標生成本体(layout_global/layout_local/parallel/recompose)
-│   ├── audit/              #   読み取り専用監査 3 本(tiles/names/layout)
+│   ├── audit/              #   読み取り専用監査 3 本(atlas/names/layout)
 │   ├── experiments/        #   [実験] サブセット抽出・端到解析・ハブ抑制・レポート・
 │   │                       #   本文次数比較ツール(canonical チェーン外)
-│   └── cli.py              #   python -m wu <sub>(stages/plan/run + subset-id/subset-bfs/analyze)
-├── tests/                  # スクリプト式テスト 10 本 + fixture.py(共有合成データ)
-├── viewer/                 # React+TS+three ビューア(v6)
+│   └── cli.py              #   python -m wu <sub>(serve/stages/plan/run + subset-id/subset-bfs/analyze)
+├── tests/                  # スクリプト式テスト 11 本 + fixture.py(共有合成データ)
+├── viewer/                 # React+TS+three ビューア
 ├── notebooks/poc_colab.ipynb  # Colab 実行版 PoC(閲覧用)
 └── results/SUMMARY.md      # ★ 評価レポート(最新状態・テーマ別)
 ```
@@ -66,7 +67,7 @@ data/
 ├── final/       # [成果=契約] 銀河/マクロ台帳(galaxies / macros / pairs / catalog_meta)
 ├── layout/      # [成果] 座標 run 別ディレクトリ(命名 <YYYYMMDD>_<slug>、§6)
 │   └── <run>/   #   macro/galaxy/article_positions + layout_meta + preview + shards(キャッシュ)
-└── spatial/     # [成果=配信] ビューア公開面(bootstrap.json + tiles/)。URL は run 名と無縁
+└── atlas/       # [成果=配信] ビューア公開面(universe.json + stars.bin + index/)
 ```
 
 - パスを触る改修は `wu/paths.py` の `Dirs` クラスと成果物レジストリ
@@ -76,18 +77,18 @@ data/
 - community の tag 規約: `res<R>`=マクロ一括 / `res<R>_sub`=2 段階(銀河)/
   `_body`=本文リンクグラフ / `_B40` 等=剪定グラフ系。
 - `data/` の中間生成物(parsed/graph/shards/チェックポイント)は上流から再生成できる。
-  成果物(community/final/layout の positions/spatial)は原則保持。
+  成果物(community/final/layout の positions/atlas)は原則保持。
 
 ## 2. 環境要件
 
 - **Python 3.10–3.13**(検証: 3.11.2 / 3.13.11)
 - 依存: `pip install -r requirements.txt`(ピン留め — バージョンは同ファイルが正)
 - **ディスク**: フルパイプラインで ~15GB 空き(dump 1.13GB + XML 4.7GB + edges 1.14GB +
-  本文 edges 0.6GB + parsed/community/final/layout/spatial)
+  本文 edges 0.6GB + parsed/community/final/layout/atlas 0.7GB)
 - **RAM**: 16GB でサブセット実験まで / **32GB 推奨**(全グラフ Leiden 用、実測 RSS 7–9GB)
 - **OS**: Windows/macOS/Linux いずれも可。コードはクロスプラットフォーム(メモリ返却最適化
   `malloc_trim` は Linux 専用だが不在時は自動無効化)。Windows でメモリが気になる場合は WSL2 推奨。
-- ビューアは Node.js(npm)+ 静的配信用の http サーバ(Python 同梱のもので可)。
+- ビューアのビルドに Node.js 22.18 以降(npm)。配信は `python -m wu serve`(追加の依存なし)。
 
 ### 動作確認(ネット不要・数分)
 
@@ -213,7 +214,9 @@ python -m wu run dedup detect subdivide metrics cluster export purity catalog --
 #   tag 等の正準値はステージ定義の既定(res1 → res1_sub・max_galaxy 10000・
 #   purity v2・catalog topK)。変える場合は --set subdivide.max_galaxy=… 等で
 
-# 2) (任意) 本文リンク・剪定腕: python -m wu run body_edges / prune --set …
+# 2) 本文リンク(ビューアの関連記事・航路に使う。無ければ pagelinks で代替され質が落ちる)
+python -m wu run body_edges --base data
+#   (任意) 剪定腕: python -m wu run prune --set …
 
 # 3) 銀河団ラベルのキュレーション: 正典コピー(リポジトリ追跡下)は
 #    results/macro_label_overrides.json。data/final/ へコピーすると出版時に
@@ -228,8 +231,8 @@ python -m wu run layout_global layout_local publish --base data --run <RUN>
 #   LPT 分割の並列ジョブ → 走査なしマージ)。フルランの目安 ~5分(jobs=CPU 数)
 
 # 5) 配信とビューア
-python -m http.server 8000        # リポジトリルート(別ターミナル)
-cd viewer && npm install && npm run dev    # http://localhost:5173
+cd viewer && npm install && npm run build && cd ..
+python -m wu serve                # http://127.0.0.1:8000/
 ```
 
 ### run の命名と採用
@@ -243,7 +246,7 @@ cd viewer && npm install && npm run dev    # http://localhost:5173
   既定値であり、「いま公開中の座標」を指す。
 - 新しい座標 run を**採用**する手順: 4) を新 run 名で実行 →
   `configs/publish.json` を新 run 名に更新してコミット → `python -m wu run publish`
-  で再出版(ビューアは常に spatial/ を読むので URL は不変)。
+  で再出版(出版の前に `wu serve` を止め、終わったら起動し直す。稼働中は索引を開いたままのため)。
   比較実験は run を並べるだけでよい(上書き事故が起きない)。
 - 既存 run の記事座標を再利用する場合は 4) の layout_local の代わりに
   `python -m wu run recompose --set recompose.from_run=<旧RUN> --set recompose.to_run=<新RUN>`
@@ -263,8 +266,7 @@ cd viewer && npm install && npm run dev    # http://localhost:5173
 | pandas/pyarrow バージョン差エラー | `pip install -U pandas pyarrow`(pandas 2.x でも概ね動作、検証は 3.0.6) |
 | Windows で RSS が高止まり | `malloc_trim` 不在のため。WSL2 なら Linux と同挙動 |
 | 数値が検証値と微妙に違う | ダンプが更新されている可能性(§3 の SHA-256 確認) |
-| ビューアがデータを取得できない | リポジトリルートで `python -m http.server 8000` が起動しているか(vite proxy の転送先)。file:// 直オープンは CORS で不可 |
-| 星の hover 名が `local#NN` になる | 記事が無いのではなく**タイトルが引けていない**状態。①`python -m wu run audit_tiles --base data` でサイドカー(`spatial/tiles/gal_*.json`)の欠落・不足を計測(欠落があれば `python -m wu run publish` を再実行)②データ側が 0 件ならビューア側のタイル LRU 追い出しが原因(浮上中銀河は `pinTiles` で保護・`Entry.titles` 参照で hover 名をキャッシュ状態から独立させ済み。DevTools の `[tile N] サイドカー…` 警告で判別) |
+| ビューアがデータを取得できない | `python -m wu serve` が起動しているか(`npm run dev` の転送先でもある)。`data/atlas/` が無ければ `python -m wu run publish`。整合の確認は `python -m wu run audit_atlas` |
 | 銀河名が「〜のスタブ」等のまま | 保守サフィックスは語幹正規化済み(`wu/community/catalog.py` の `_stem_name`)。`python -m wu run audit_names --base data` で再計測し、残存パターンがあれば `MAINT_SUFFIX_RE` か `NAME_BLACKLIST` に追加 → `python -m wu run catalog publish` 再実行(再 Leiden/再レイアウト不要) |
 | 銀河団ラベルが「ISBN」「地理座標系」等ハブ記事名になる | 既定導出(rep_titles 先頭 16 文字)の限界。リポジトリ同梱のキュレーション表(正典)`results/macro_label_overrides.json` を `data/final/` へコピー → `python -m wu run publish` 再実行(§6 の 3b)。編集し直す場合: `python -m wu run audit_names --base data --set audit_names.dump_macro_labels=true` → `final/macro_label_overrides.template.json` の label を編集 → `final/macro_label_overrides.json` として保存(正典コピーへの反映も忘れずに) |
 | 銀河団が平坦(円盤状)に見える / `layout_meta.json` の `galaxy_spill_count > 0` | `python -m wu run audit_layout --base data --run <RUN>` で計測する(読み取り専用・再計算なし): ①spill 一覧(超過順、r/Rm・マクロ規模・銀河名などの文脈列付き)②マクロ毎の平坦度 + 重心配置率(medium + 孤立銀河の成員比)③両者の相関(円盤化 = 重心配置銀河の境界付近への集中という仮説の定量検証)。`layout_meta.json` の quality 数値と突合し、不一致は警告する |
