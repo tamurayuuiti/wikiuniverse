@@ -6,6 +6,8 @@
 // - 両端から 1 段ずつ広げ、向かい合う 2 つの波面を結ぶリンクを、重みの小さい記事から
 //   順に読んで探す。残りをどう組み合わせても今の道に勝てなくなったら読むのをやめる
 //   (= 全部読んだのと同じ答えだと分かった時点で止まる)。
+// - 手間のかかる記事が出発地なら、2 歩先の表(記事ごとに 1 つ)を先に読む。どの記事へ
+//   最低いくらの重みで行けるかが分かるので、つながる所だけを確かめれば済む。
 // - 話題をつたう道は、銀河どうしの最も易しい一歩から「あと最低どれだけかかるか」を
 //   見積もり、見込みの無い記事を読まずに捨てる。
 //
@@ -27,10 +29,18 @@ export interface Rule {
   limit?: number
 }
 
+/** 2 歩で行ける記事と、途中の記事の重みの下限。 */
+export interface Two {
+  ids: number[]
+  low: number[]
+}
+
 const NONE = 255
 const MAX_STEPS = 40
 const BEAM = 4000
 const NEAR_DEPTH = 3
+/** 波面を結ぶリンクを探すとき、最初に読む手間(単位は shelf.ts の Blocks.tally。回を追うごとに倍にする)。 */
+const BATCH = 600
 const FAR = 60 // 話題をつたう道の、費用の最初の上限
 
 /** 片側から広げた波。 */
@@ -100,13 +110,17 @@ interface Bridge {
 }
 
 export class Router {
+  /** 2 歩先の表(1 回で約 30 KB)を読むのは、読まない場合の手間がこれ以上のとき。 */
+  worth = 100
   private readonly g: Graph
   private readonly f: Wave
   private readonly b: Wave
+  private readonly two: (id: number) => Promise<Two | null>
   private last: Promise<unknown> = Promise.resolve()
 
-  constructor(g: Graph) {
+  constructor(g: Graph, two: (id: number) => Promise<Two | null> = () => Promise.resolve(null)) {
     this.g = g
+    this.two = two
     this.f = new Wave(g.out, g.n)
     this.b = new Wave(g.in, g.n)
   }
@@ -136,7 +150,7 @@ export class Router {
       live()
       let spent: 'f' | 'b' = 'f'
       if (f.depth + r.depth > 0 || !rule.indirect) {
-        const got = await this.bridge(live)
+        const got = await this.shortcut(a, avoid, live) ?? await this.bridge(live)
         if (got.link) return [...f.trace(got.link[0]).reverse(), ...r.trace(got.link[1])]
         spent = got.spent
       }
@@ -144,6 +158,43 @@ export class Router {
       else await r.advance(v => v !== a && ok(v), this.weight)
     }
     return null
+  }
+
+  /**
+   * bridge と同じ答えを、出発地 a の 2 歩先の表を使って出す。表が無いか、使うまでもなければ null。
+   * 表の重みは下限なので、和の下限が小さい記事から順にリンク元を読み、今の道に勝てなくなったら止める。
+   */
+  private async shortcut(a: number, avoid: boolean, live: () => void): Promise<Bridge | null> {
+    const { f, b: r, g } = this
+    if (!avoid || f.depth !== 1) return null
+    const toll = (w: Wave): number => {
+      const tally = w.links.tally()
+      return w.front.reduce((_, v) => tally(v), 0)
+    }
+    const tollF = toll(f)
+    const tollB = toll(r)
+    if (Math.min(tollF, tollB) < this.worth) return null
+    const two = await this.two(a)
+    if (!two) return null
+    const near: [v: number, low: number][] = []
+    two.ids.forEach((v, i) => {
+      if (r.level[v] === r.depth) near.push([v, two.low[i] + r.cost[v]])
+    })
+    near.sort((p, q) => p[1] - q[1] || p[0] - q[0])
+    let best = Infinity
+    let link: [number, number] | null = null
+    for (let i = 0, size = 8; i < near.length && near[i][1] < best; size *= 2) {
+      live()
+      const some = near.slice(i, i += size).filter(p => p[1] < best).map(p => p[0])
+      const inn = await g.in.of(some)
+      for (const v of some) {
+        for (const u of inn(v)) {
+          if (f.level[u] === 1 && f.cost[u] + r.cost[v] < best) [best, link] = [f.cost[u] + r.cost[v], [u, v]]
+        }
+      }
+    }
+    // つながらなければ、次も表が使えるよう、なるべく目的地の側を広げる。
+    return { link, spent: tollB <= 2 * tollF ? 'b' : 'f' }
   }
 
   /** 2 つの波面を結ぶ、重みの和が最小のリンク(それが最小だと確かめてから返す)。 */
@@ -156,7 +207,7 @@ export class Router {
     let y = 0
     let best = Infinity
     let link: [number, number] | null = null
-    let budget = 250_000
+    let budget = BATCH
     for (;;) {
       if (x >= F.ids.length) return { link, spent: 'f' }
       if (y >= B.ids.length) return { link, spent: 'b' }
@@ -164,28 +215,43 @@ export class Router {
       live()
       let nx = x
       let ny = y
+      // 手間 most までで、区切り i, j へ近づけるだけ進む(少なくとも 1 件)。
+      const go = (i: number, j: number, most: number): void => {
+        const f = F.toll[i] - F.toll[x]
+        const share = most * (f / Math.max(1, f + B.toll[j] - B.toll[y]))
+        while (nx < i && F.toll[nx + 1] - F.toll[x] <= share) nx++
+        while (ny < j && B.toll[ny + 1] - B.toll[y] <= most - share) ny++
+        if (nx === x && ny === y) {
+          if (i > x) nx++
+          else ny++
+        }
+      }
       if (best < Infinity) {
         // 「これより先は、どの組も今の道に勝てない」と言えるまでに読む量が最小の区切りを選ぶ。
         let least = Infinity
+        let [ex, ey] = [x, y]
         let j = B.ids.length
         for (let i = x; i <= F.ids.length; i++) {
           if (i === F.ids.length) j = y
           else while (j > y && F.cost[i] + B.cost[j - 1] >= best) j--
-          const bytes = F.bytes[i] + B.bytes[j]
-          if (bytes < least) [least, nx, ny] = [bytes, i, j]
+          const toll = F.toll[i] + B.toll[j]
+          if (toll < least) [least, ex, ey] = [toll, i, j]
         }
+        // 読むうちにもっと良い道が見つかれば、残りは読まずに済む。
+        if (least - F.toll[x] - B.toll[y] <= budget * 1.5) [nx, ny] = [ex, ey]
+        else go(ex, ey, budget)
       } else {
-        const restF = F.bytes[F.ids.length] - F.bytes[x]
-        const restB = B.bytes[B.ids.length] - B.bytes[y]
+        const restF = F.toll[F.ids.length] - F.toll[x]
+        const restB = B.toll[B.ids.length] - B.toll[y]
         if (Math.min(restF, restB) <= budget) {
           if (restF <= restB) nx = F.ids.length
           else ny = B.ids.length
         } else {
-          while (nx < F.ids.length && (nx === x || F.bytes[nx + 1] - F.bytes[x] <= budget / 2)) nx++
-          while (ny < B.ids.length && (ny === y || B.bytes[ny + 1] - B.bytes[y] <= budget / 2)) ny++
+          while (nx < F.ids.length && (nx === x || F.toll[nx + 1] - F.toll[x] <= budget / 2)) nx++
+          while (ny < B.ids.length && (ny === y || B.toll[ny + 1] - B.toll[y] <= budget / 2)) ny++
         }
-        budget *= 2
       }
+      budget *= 2
       const us = F.ids.slice(x, nx)
       const vs = B.ids.slice(y, ny)
       const [out, inn] = await Promise.all([this.g.out.of(us), this.g.in.of(vs)])
@@ -206,15 +272,15 @@ export class Router {
     }
   }
 
-  /** 波面を軽い順に並べ、先頭 i 件を読むのに要る通信量 bytes[i] を添える。 */
-  private sorted(w: Wave): { ids: number[]; cost: Float64Array; bytes: Float64Array } {
+  /** 波面を軽い順に並べ、先頭 i 件を読む手間 toll[i] を添える。 */
+  private sorted(w: Wave): { ids: number[]; cost: Float64Array; toll: Float64Array } {
     const ids = [...w.front].sort((p, q) => w.cost[p] - w.cost[q] || p - q)
-    const bytes = new Float64Array(ids.length + 1)
-    const seen = new Set<number>()
+    const toll = new Float64Array(ids.length + 1)
+    const tally = w.links.tally()
     ids.forEach((v, i) => {
-      bytes[i + 1] = bytes[i] + w.links.cost(v, seen)
+      toll[i + 1] = tally(v)
     })
-    return { ids, cost: Float64Array.from(ids, v => w.cost[v]), bytes }
+    return { ids, cost: Float64Array.from(ids, v => w.cost[v]), toll }
   }
 
   // ---- 話題をつたう道 --------------------------------------------------------
@@ -254,7 +320,7 @@ export class Router {
 
     for (;;) {
       live()
-      // 読む量の少ない側を 1 段進める。
+      // 読む手間の少ない側を 1 段進める。
       const plans = sides.map(s => {
         if (s.levels.length > NEAR_DEPTH) return null
         const L = s.levels[s.levels.length - 1]
@@ -262,11 +328,11 @@ export class Router {
         const pick = L.id.map((_, i) => i)
           .filter(i => L.id[i] !== s.end && bound(i) < best)
           .sort((i, j) => bound(i) - bound(j)).slice(0, BEAM)
-        const seen = new Set<number>()
-        return pick.length ? { s, L, pick, bytes: pick.reduce((x, i) => x + s.links.cost(L.id[i], seen), 0) } : null
+        const tally = s.links.tally()
+        return pick.length ? { s, L, pick, toll: pick.reduce((_, i) => tally(L.id[i]), 0) } : null
       }).filter(p => p !== null)
       if (!plans.length) return path
-      const { s, L, pick } = plans.reduce((p, q) => (q.bytes < p.bytes ? q : p))
+      const { s, L, pick } = plans.reduce((p, q) => (q.toll < p.toll ? q : p))
       const other = sides[s === sides[0] ? 1 : 0]
       const lists = await s.links.of(pick.map(i => L.id[i]))
       const at = new Map<number, number>()

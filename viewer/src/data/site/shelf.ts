@@ -165,6 +165,12 @@ export class Shelf<T> {
   }
 }
 
+/**
+ * 離れた所を読む要求 1 回を、ブロック何個分の通信とみなすか。間がこれより狭ければまとめて読む。
+ * 大きくすると要求が減り、読む量が増える(2 → 8 で、話題をつたう道の要求は約 4 割減り、量は約 4 割増える)。
+ */
+const ASK = 8
+
 /** 固定長のブロックに切った行。行の先頭の値は、続く値の個数(どちらも varint)。 */
 export class Blocks {
   /** 目次を読む(最初の 1 回だけ)。 */
@@ -178,7 +184,7 @@ export class Blocks {
     this.size = size
     this.pieces = new Pieces(read, name, files, {
       at: p => p * size,
-      gap: 2,
+      gap: ASK,
       keep: 16_000,
       make: b => b,
     })
@@ -196,16 +202,26 @@ export class Blocks {
     return [a, Math.min(n - 1, firstTrue(n, i => this.rowAt[i + 1] > row + 1))]
   }
 
-  /** この行を読むと増える通信量。seen = すでに数えたブロック(数えた分を足していく)。 */
-  cost(row: number, seen: Set<number>): number {
-    const [a, b] = this.span(row)
-    let bytes = 0
-    for (let p = a; p <= b; p++) {
-      if (seen.has(p) || this.pieces.has(p)) continue
-      seen.add(p)
-      bytes += this.size
+  /** 読む行を足していったときの手間(要求 1 回 = ASK、ブロック 1 個 = 1)の合計を返す係。 */
+  tally(): (row: number) => number {
+    const seen = new Set<number>()
+    let sum = 0
+    const near = (p: number, step: number): number => {
+      for (let d = 1; d <= ASK; d++) if (seen.has(p + d * step)) return d
+      return Infinity
     }
-    return bytes
+    return row => {
+      const [a, b] = this.span(row)
+      for (let p = a; p <= b; p++) {
+        if (seen.has(p) || this.pieces.has(p)) continue
+        const l = near(p, -1)
+        const r = near(p, 1)
+        if (l + r === Infinity) sum += Math.min(l, r, ASK + 1) // 片側の要求に足すか、新しく頼む
+        else if (l + r > ASK) sum += l + r - 1 - ASK // 両側の要求が 1 回にまとまる
+        seen.add(p)
+      }
+      return sum
+    }
   }
 
   /** 行を読み、行番号 → 値の始まり(個数の所)の引き方を返す。open() の後で呼ぶ。 */

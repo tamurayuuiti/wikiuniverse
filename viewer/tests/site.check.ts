@@ -18,10 +18,11 @@ const head = JSON.parse(await readFile(join(site, 'site.json'), 'utf8'))
 const root = join(site, 'd', head.version)
 const answers = JSON.parse(await readFile(file, 'utf8'))
 
-const used = { asks: 0, bytes: 0 }
+const used = { asks: 0, bytes: 0, two: 0 }
 const read = async (name, from, to) => {
   if (from === undefined) return new Uint8Array(await readFile(join(root, name)))
   used.asks++
+  if (name.startsWith('two.')) used.two++
   used.bytes += to - from
   const f = await open(join(root, name))
   try {
@@ -38,7 +39,7 @@ const indeg = parseIndeg(await inflate(await read('indeg.bin')), n)
 const cross = await inflate(await read('cross.bin'))
 const fresh = () => new Library(read, head, universe.galaxies.map(g => ({ ...g, macro: g.macro })), indeg, cross)
 const lib = fresh()
-const { router } = lib as unknown as { router: { cost(p: number[]): number; leaps(p: number[]): number } }
+const { router } = lib as unknown as { router: { worth: number; cost(p: number[]): number; leaps(p: number[]): number } }
 
 const mid = xs => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)] ?? 0
 const report = (label, runs) => console.log(
@@ -100,6 +101,8 @@ async function timed<T>(runs: Run[], work: () => Promise<T>): Promise<T> {
 }
 const firstRuns: Run[] = []
 await each('航路(すべて)', answers.routes, async ([a, b, want]) => {
+  // 2 歩先の表を必ず使う場合と、手間を見て決める場合(小さな宇宙では使わない)の両方を試す。
+  router.worth = router.worth ? 0 : 100
   const first = await timed(firstRuns, () => lib.routes(a, b)).catch(e => {
     if (want.length) throw e
     return []
@@ -133,6 +136,8 @@ await each('航路(すべて)', answers.routes, async ([a, b, want]) => {
   if (mine) assert.equal(new Set(ids(mine)).size, mine.stops.length)
   better[x < y - 1e-6 ? 'near' : 'same']++
 })
+assert.ok(used.two > 0, '2 歩先の表を使う航路が 1 件も無い')
+console.log(`2 歩先の表を読んだ回数: ${used.two}`)
 report('最短の道', firstRuns)
 report('別の道', otherRuns)
 report('話題をつたう道', nearRuns)

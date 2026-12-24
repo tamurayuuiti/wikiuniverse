@@ -13,7 +13,7 @@ import type { Place } from './graph.ts'
 import { Names } from './names.ts'
 import type { Found } from './names.ts'
 import { Hops, Router } from './route.ts'
-import type { Rule } from './route.ts'
+import type { Rule, Two } from './route.ts'
 import { Shelf } from './shelf.ts'
 import type { Read } from './shelf.ts'
 
@@ -35,6 +35,8 @@ const LINKS = 150
 const STOP_LINKS = 60
 const ALTERNATIVES = 2
 const QUIET_CAPS = [150, 600, 5000]
+const TWO_STEP = 3
+const TWO_LEVELS = 4
 
 type Picks = Record<'any' | 'known', [id: number, title: string, galaxy: number][]>
 
@@ -63,6 +65,20 @@ const has = (sorted: Int32Array, v: number): boolean => {
   return sorted[lo] === v
 }
 
+/** 重みの段階ごとに、記事の番号が並ぶ(wu/atlas/site.py の _encode_two)。空なら、表を持たない記事。 */
+function parseTwo(b: Uint8Array): Two | null {
+  const v = new Varints(b)
+  const ids: number[] = []
+  const low: number[] = []
+  for (let k = 0; k < TWO_LEVELS; k++) {
+    for (let n = v.next(), x = 0; n > 0; n--) {
+      ids.push(x += v.next())
+      low.push(k * TWO_STEP)
+    }
+  }
+  return ids.length ? { ids, low } : null
+}
+
 const same = (a: number[], b: number[]): boolean => a.length === b.length && a.every((v, i) => v === b[i])
 
 export class Library {
@@ -71,6 +87,7 @@ export class Library {
   private readonly names: Names
   private readonly router: Router
   private readonly rel: Shelf<{ b: Uint8Array; rows: number }>
+  private readonly two: Shelf<Two | null>
   private hops: Promise<Hops> | null = null
   private pool: Promise<Picks> | null = null
 
@@ -78,7 +95,8 @@ export class Library {
     this.read = read
     this.g = new Graph(read, head.shelves, head.block, places, indeg, cross)
     this.names = new Names(this.g, read, head.shelves)
-    this.router = new Router(this.g)
+    this.router = new Router(this.g, id => this.twoSteps(id))
+    this.two = new Shelf(read, 'two', head.shelves.two, parseTwo)
     this.rel = new Shelf(read, 'rel', head.shelves.rel, (b, _first, rows) => ({ b, rows }))
   }
 
@@ -267,6 +285,13 @@ export class Library {
     })
     const path = await this.router.near(a, b, this.avoidable(known), known, await this.hops, live)
     return path && { key: 'near', stops: await this.stops(path) }
+  }
+
+  /** 2 歩先の表。持っていない記事なら null。 */
+  private async twoSteps(id: number): Promise<Two | null> {
+    await this.two.open()
+    if (this.two.firstRow(this.two.pieceOf(id)) !== id) return null
+    return (await this.two.rows([id]))(id)[0]
   }
 
   private parseHops(x: Uint8Array): Hops {
