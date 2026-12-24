@@ -211,27 +211,35 @@ export class Library {
 
   // ---- 航路 ------------------------------------------------------------------
 
-  /** 最短・別の道・有名な記事を通らない道。見つかるたびに、そこまでの一覧を渡す。 */
-  async routes(a: number, b: number, found: (o: Option[]) => void = () => {}, live: () => void = () => {}): Promise<Option[]> {
+  /** 最短の道だけの一覧。 */
+  async routes(a: number, b: number, live: () => void = () => {}): Promise<Option[]> {
     this.check(a)
     this.check(b)
     if (a === b) throw new Error('出発地と目的地が同じです')
-    let avoid = true
-    let first = await this.router.find(a, b, { avoid }, live)
-    if (!first) { // 交差点を避けると道が無い
-      avoid = false
-      first = await this.router.find(a, b, { avoid }, live)
-      if (!first) throw new Error('リンクをたどって行ける道がありません')
-    }
+    const first = await this.router.find(a, b, { avoid: true }, live)
+      ?? await this.router.find(a, b, { avoid: false }, live) // 交差点を避けると道が無い
+    if (!first) throw new Error('リンクをたどって行ける道がありません')
+    return [{ key: 'short', stops: await this.stops(first) }]
+  }
+
+  /** 交差点を避けられるか(避けると道が無いときだけ、最短の道が交差点を通る)。 */
+  private avoidable(paths: number[][]): boolean {
+    return !paths.some(p => p.slice(1, -1).some(v => this.g.isCross(v)))
+  }
+
+  /** 別の道・有名な記事を通らない道(first = 最短の道は含めない)。見つかるたびに、そこまでの一覧を渡す。 */
+  async others(
+    a: number, b: number, first: number[], found: (o: Option[]) => void = () => {}, live: () => void = () => {},
+  ): Promise<Option[]> {
+    const avoid = this.avoidable([first])
     const options: Option[] = []
-    const paths: number[][] = []
+    const paths = [first]
     const add = async (key: string, path: number[]): Promise<void> => {
       if (paths.some(p => same(p, path))) return
       paths.push(path)
       options.push({ key, stops: await this.stops(path) })
       found([...options])
     }
-    await add('short', first)
     const banned = new Set<number>()
     for (let k = 1, last = first; k <= ALTERNATIVES; k++) {
       for (const v of last.slice(1, -1)) banned.add(v)
@@ -257,8 +265,7 @@ export class Library {
       this.hops = null
       throw e
     })
-    const avoid = !known.some(p => p.slice(1, -1).some(v => this.g.isCross(v)))
-    const path = await this.router.near(a, b, avoid, known, await this.hops, live)
+    const path = await this.router.near(a, b, this.avoidable(known), known, await this.hops, live)
     return path && { key: 'near', stops: await this.stops(path) }
   }
 

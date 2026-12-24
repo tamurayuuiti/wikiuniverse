@@ -12,7 +12,7 @@ import { fetchReason } from '@/data/reason'
 import { LICENSE_URL } from '@/data/wiki'
 import { stopsOf, useStore } from '@/state/store'
 import type { RouteScene } from '@/state/store'
-import { openArticle, pickOption, seekNear, setPlaying, setPreview, visitStop } from '@/state/voyage'
+import { openArticle, pickOption, seekNear, seekOthers, setPlaying, setPreview, visitStop } from '@/state/voyage'
 import { Card, Lead } from './Card'
 
 const tone = (color: string): CSSProperties => ({ '--c': color }) as CSSProperties
@@ -76,7 +76,8 @@ export function RouteCard({ atlas, scene }: { atlas: Atlas; scene: RouteScene })
   const stops = stopsOf(scene)
   const here = at >= 0 ? stops[at] : null
   const end = at === stops.length - 1
-  const seekable = api.near !== undefined && !plan.options.some(o => o.key === 'near')
+  const nearable = api.near !== undefined && !plan.options.some(o => o.key === 'near')
+  const seekable = plan.others === 'unasked' || nearable
   const row = useRef<HTMLLIElement>(null)
   useEffect(() => {
     row.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
@@ -113,9 +114,12 @@ export function RouteCard({ atlas, scene }: { atlas: Atlas; scene: RouteScene })
               </li>
             ))}
           </ol>
-          {plan.searching && <p className="sub" role="status">ほかの道を探しています</p>}
-          {seekable && !plan.searching && (
-            <div className="acts"><button onClick={() => void seekNear()}>話題をつたう道を探す</button></div>
+          {plan.others === 'seeking' && <p className="sub" role="status">別の道を探しています</p>}
+          {seekable && plan.others !== 'seeking' && (
+            <div className="acts">
+              {plan.others === 'unasked' && <button onClick={() => void seekOthers()}>別の道を探す</button>}
+              {nearable && <button onClick={() => void seekNear()}>話題をつたう道を探す</button>}
+            </div>
           )}
         </>
       )}
