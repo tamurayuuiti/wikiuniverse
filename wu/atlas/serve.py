@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import os
 import shutil
 import sys
 from functools import lru_cache
@@ -36,6 +37,7 @@ class BadRequest(ValueError):
 def make_api(atlas: Atlas):
     """パス → 応答オブジェクト。該当なしは KeyError、入力不正は BadRequest。"""
     article = lru_cache(512)(atlas.article)
+    routes = lru_cache(256)(atlas.routes)
 
     def number(q, key, default=None):
         v = q.get(key, default)
@@ -51,6 +53,8 @@ def make_api(atlas: Atlas):
             return atlas.search(q.get("q", ""), max(1, min(number(q, "limit", 12), 50)))
         if path == "article":
             return article(number(q, "id"))
+        if path == "brief":
+            return atlas.brief(atlas.check(number(q, "id")))
         if path == "lookup":
             i = atlas.alias(q.get("title", ""))
             if i is None:
@@ -58,14 +62,17 @@ def make_api(atlas: Atlas):
             return atlas.brief(i)
         if path == "titles":
             return atlas.titles(number(q, "galaxy"))
-        if path == "route":
-            r = atlas.route(number(q, "from"), number(q, "to"),
-                            q.get("scenic") == "1")
-            if r is None:
+        if path == "routes":
+            a, b = number(q, "from"), number(q, "to")
+            if a == b:
+                raise BadRequest("出発地と目的地が同じです")
+            r = routes(a, b)
+            if not r:
                 raise KeyError("リンクをたどって行ける道がありません")
             return r
         if path == "picks":
-            return atlas.picks(max(1, min(number(q, "n", 6), 24)))
+            return atlas.picks(max(1, min(number(q, "n", 6), 24)),
+                               known=q.get("known") == "1")
         raise KeyError(f"未知の API: {path}")
     return api
 
@@ -136,9 +143,14 @@ def make_handler(root: Path, api):
     return Handler
 
 
+class Server(ThreadingHTTPServer):
+    # Windows では、再利用を許すと同じポートに何重にも起動でき、古い版が応答し続ける。
+    allow_reuse_address = os.name != "nt"
+
+
 def make_server(base, host: str, port: int) -> ThreadingHTTPServer:
     root = Dirs(base).atlas
-    return ThreadingHTTPServer((host, port), make_handler(root, make_api(Atlas(root))))
+    return Server((host, port), make_handler(root, make_api(Atlas(root))))
 
 
 def main(a) -> None:
@@ -146,6 +158,9 @@ def main(a) -> None:
         srv = make_server(a.base, a.host, a.port)
     except FileNotFoundError as e:
         sys.exit(f"[serve] {e}")
+    except OSError as e:
+        sys.exit(f"[serve] ポート {a.port} を使えません。起動済みのサーバを止めるか、"
+                 f"--port で変えてください({e})")
     print(f"[serve] http://{a.host}:{a.port}/  (Ctrl+C で終了)", flush=True)
     try:
         srv.serve_forever()

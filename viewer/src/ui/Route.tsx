@@ -1,0 +1,151 @@
+// src/ui/Route.tsx
+// 航路の案内: 道の選択、駅の一覧、「なぜ繋がるのか」の一文、旅の途中の字幕。
+
+import { useEffect, useRef, useState } from 'react'
+import type { CSSProperties } from 'react'
+import type { Option, Stop } from '@/data/api'
+import type { Atlas } from '@/data/atlas'
+import { fieldOf } from '@/data/atlas'
+import type { Reason } from '@/data/reason'
+import { fetchReason } from '@/data/reason'
+import { stopsOf, useStore } from '@/state/store'
+import type { RouteScene } from '@/state/store'
+import { openArticle, pickOption, setPlaying, setPreview, visitStop } from '@/state/voyage'
+import { Card, Lead } from './Card'
+
+const tone = (color: string): CSSProperties => ({ '--c': color }) as CSSProperties
+
+const NAMES: Record<string, string> = {
+  short: '最短',
+  alt1: '別の道',
+  alt2: 'さらに別の道',
+  near: '話題をつたう道',
+  quiet: '有名な記事を通らない道',
+}
+
+type Found = { state: 'wait' | 'gone' | 'fail' } | { state: 'ok'; reason: Reason }
+
+function useReason(from: string, to: string): Found {
+  const key = `${from}\n${to}`
+  const [got, setGot] = useState<{ key: string; found: Found } | null>(null)
+  useEffect(() => {
+    let live = true
+    const put = (found: Found): void => {
+      if (live) setGot({ key: `${from}\n${to}`, found })
+    }
+    fetchReason(from, to).then(
+      r => put(r ? { state: 'ok', reason: r } : { state: 'gone' }),
+      () => put({ state: 'fail' }),
+    )
+    return () => {
+      live = false
+    }
+  }, [from, to])
+  return got?.key === key ? got.found : { state: 'wait' }
+}
+
+function Quote({ r }: { r: Reason }) {
+  return <q>{r.before}<mark>{r.word}</mark>{r.after}</q>
+}
+
+/** 駅と駅の間: 前の記事のどの文に、次の記事が出てくるか。 */
+function Leg({ from, to }: { from: Stop; to: Stop }) {
+  const f = useReason(from.title, to.title)
+  return (
+    <div className="leg">
+      {f.state === 'ok' && <Quote r={f.reason} />}
+      {f.state === 'wait' && <span className="wait">本文を読んでいます</span>}
+      {f.state === 'gone' && <span>いまの本文には見当たりません(データ取得後に書き換えられたようです)</span>}
+      {f.state === 'fail' && <span>本文を読めませんでした</span>}
+      <small>
+        {f.state === 'ok' && f.reason.section && `「${f.reason.section}」の節 ・ `}
+        {from.out.toLocaleString('ja-JP')} 本のリンクから{to.mutual && ' ・ 互いに言及'}
+      </small>
+    </div>
+  )
+}
+
+const through = (o: Option): string =>
+  o.stops.length > 2 ? o.stops.slice(1, -1).map(s => s.title).join(' → ') : '直接つながっています'
+
+export function RouteCard({ atlas, scene }: { atlas: Atlas; scene: RouteScene }) {
+  const playing = useStore(s => s.playing)
+  const { plan, pick, at } = scene
+  const stops = stopsOf(scene)
+  const here = at >= 0 ? stops[at] : null
+  const end = at === stops.length - 1
+  const row = useRef<HTMLLIElement>(null)
+  useEffect(() => {
+    row.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  }, [at])
+  return (
+    <Card color={fieldOf(atlas, (here ?? stops[0]).galaxy).color} label="航路">
+      <h1>{plan.from.title}<em>から</em>{plan.to.title}<em>まで</em></h1>
+      <p className="sub">{end ? `リンクを ${stops.length - 1} 回たどって着きました` : `リンクを ${stops.length - 1} 回たどると着きます`}</p>
+      <div className="acts">
+        <button className="main" onClick={() => setPlaying(!playing)}>
+          {at < 0 ? '出発する' : playing ? '止める' : end ? 'もう一度たどる' : '進む'}
+        </button>
+        {here && <button onClick={() => visitStop(-1)}>全体を見る</button>}
+        {here && <button onClick={() => void openArticle(here.id)}>この記事で降りる</button>}
+      </div>
+      {!here && plan.options.length > 1 && (
+        <>
+          <h2>道を選ぶ</h2>
+          <ol className="options">
+            {plan.options.map((o, i) => (
+              <li key={o.key}>
+                <button
+                  aria-pressed={i === pick}
+                  onClick={() => i !== pick && pickOption(i)}
+                  onPointerEnter={() => setPreview(i)}
+                  onPointerLeave={() => setPreview(null)}
+                  onFocus={() => setPreview(i)}
+                  onBlur={() => setPreview(null)}
+                >
+                  <span className="t">{NAMES[o.key] ?? o.key}</span>
+                  <span className="n">{o.stops.length - 1} 回</span>
+                  <span className="s">{through(o)}</span>
+                </button>
+              </li>
+            ))}
+          </ol>
+        </>
+      )}
+      <h2>道のり</h2>
+      <ol className="stops">
+        {stops.map((s, i) => (
+          <li key={s.id} ref={i === at ? row : undefined}
+              className={i === at ? 'here' : i < at ? 'past' : ''} style={tone(fieldOf(atlas, s.galaxy).color)}>
+            {i > 0 && <Leg from={stops[i - 1]} to={s} />}
+            <button onClick={() => visitStop(i)} aria-current={i === at ? 'step' : undefined}>
+              <i /><span className="t">{s.title}</span>
+              <span className="s">{atlas.galaxies[s.galaxy].label}</span>
+            </button>
+          </li>
+        ))}
+      </ol>
+      {here ? <Lead key={here.id} title={here.title} />
+        : <p className="count">引用: ウィキペディア日本語版(CC BY-SA 4.0)</p>}
+    </Card>
+  )
+}
+
+/** 旅の途中、宇宙の下に出す字幕。 */
+export function Caption() {
+  const scene = useStore(s => s.scene)
+  if (scene.kind !== 'route' || scene.at < 1) return null
+  const stops = stopsOf(scene)
+  return <CaptionText key={scene.at} from={stops[scene.at - 1]} to={stops[scene.at]} />
+}
+
+function CaptionText({ from, to }: { from: Stop; to: Stop }) {
+  const f = useReason(from.title, to.title)
+  if (f.state !== 'ok') return null
+  return (
+    <div className="caption">
+      <small>「{from.title}」の本文より</small>
+      <Quote r={f.reason} />
+    </div>
+  )
+}

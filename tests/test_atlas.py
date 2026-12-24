@@ -172,18 +172,27 @@ def check_query(at):
     lone = at.article(find("孤島"))
     assert lone["related"] == [] and lone["links"] == []
 
-    # 航路: 実在するリンクだけを通り、交差点(2024年)の近道を避ける
-    r = at.route(find("ラーメン"), find("量子力学"))
-    path = [s["title"] for s in r["stops"]]
-    assert path == ["ラーメン", "札幌市", "物理学者", "量子力学"], path
-    for x, y in zip(path, path[1:]):
-        assert y in LINKS[x], (x, y)
-    # 交差点を通るしかなければ通る / 道が無ければ None / 同じ記事なら 1 駅
-    r = at.route(find("北海道"), find("光子"))
-    assert r["stops"][-1]["title"] == "光子"
-    assert at.route(find("ラーメン"), find("孤島")) is None
-    assert len(at.route(3, 3)["stops"]) == 1
-    assert at.route(find("ラーメン"), find("量子力学"), scenic=True)["scenic"]
+    # 航路: どの選択肢も実在するリンクだけを通り、交差点(2024年)の近道を避ける
+    r = at.routes(find("ラーメン"), find("量子力学"))
+    paths = [[s["title"] for s in o["stops"]] for o in r]
+    assert r[0]["key"] == "short", r[0]
+    assert paths[0] == ["ラーメン", "札幌市", "物理学者", "量子力学"], paths
+    assert len({tuple(p) for p in paths}) == len(paths), paths
+    for p in paths:
+        assert len(set(p)) == len(p) and "2024年" not in p, p
+        for x, y in zip(p, p[1:]):
+            assert y in LINKS[x], (x, y)
+    s = r[0]["stops"][0]
+    assert s["out"] == 6 and len(s["links"]) == 5, s   # 行き先に交差点は出さない
+    # 直接つながる 2 記事にも、直接でない別の道を出す
+    keys = {o["key"]: [s["title"] for s in o["stops"]]
+            for o in at.routes(find("ラーメン"), find("中華麺"))}
+    assert keys["short"] == ["ラーメン", "中華麺"], keys
+    assert len(keys["alt1"]) == 3 and keys["alt1"][1] in ("醤油ラーメン", "味噌ラーメン"), keys
+    # 交差点を通るしかなければ通る / 道が無ければ空
+    r = at.routes(find("北海道"), find("光子"))
+    assert r[0]["stops"][-1]["title"] == "光子"
+    assert at.routes(find("ラーメン"), find("孤島")) == []
     assert len({p["id"] for p in at.picks(5, seed=1)}) == 5
 
 
@@ -216,6 +225,9 @@ def check_http():
         assert get("/api/titles?galaxy=-1")[0] == 404
         assert get("/api/lookup?title=nope")[0] == 404
         assert len(json.loads(get("/api/picks?n=3")[1])) == 3
+        assert json.loads(get("/api/brief?id=0")[1])["id"] == 0
+        assert get("/api/brief?id=9999")[0] == 404
+        assert get("/api/routes?from=1&to=1")[0] == 400
     finally:
         srv.shutdown()
         srv.server_close()

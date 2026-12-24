@@ -34,12 +34,23 @@ export interface Article extends Brief {
 }
 
 export interface Stop extends Brief {
+  /** 前の駅の記事も、互いに言及しているか。 */
   mutual?: boolean
+  /** この記事から出ているリンクの総数と、そのうち名の知れた行き先。 */
+  out: number
+  links: number[]
 }
 
-export interface Route {
+export interface Option {
+  /** short 最短 / alt* 別の道 / near 話題をつたう / quiet 有名な記事を通らない */
+  key: string
   stops: Stop[]
-  scenic: boolean
+}
+
+export interface Plan {
+  from: Brief
+  to: Brief
+  options: Option[]
 }
 
 async function call<T>(path: string, params: Record<string, string | number>, signal?: AbortSignal): Promise<T> {
@@ -57,7 +68,7 @@ export const api = {
   article: (id: number) => call<Article>('article', { id }),
   lookup: (title: string) => call<Brief>('lookup', { title }),
   titles: (galaxy: number) => call<string[]>('titles', { galaxy }),
-  route: (from: number, to: number, scenic: boolean) =>
-    call<Route>('route', { from, to, scenic: scenic ? 1 : 0 }),
-  picks: (n: number) => call<Brief[]>('picks', { n }),
+  brief: (id: number) => call<Brief>('brief', { id }),
+  routes: (from: number, to: number) => call<Option[]>('routes', { from, to }),
+  picks: (n: number, known = false) => call<Brief[]>('picks', { n, known: known ? 1 : 0 }),
 }

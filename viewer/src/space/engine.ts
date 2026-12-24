@@ -13,11 +13,11 @@
 //   実際の位置は宇宙のあちこちにあることを、登場の動きで伝える。
 
 import * as THREE from 'three'
-import type { Article } from '@/data/api'
+import type { Article, Stop } from '@/data/api'
 import type { Atlas, Vec3 } from '@/data/atlas'
 import { fieldOf, galaxyOf, starPosition } from '@/data/atlas'
-import { useStore } from '@/state/store'
-import type { Hover, State } from '@/state/store'
+import { stopsOf, useStore } from '@/state/store'
+import type { Hover, RouteScene, State } from '@/state/store'
 import { choose, deselect, openGalaxy, stepBack, visitStop } from '@/state/voyage'
 import { arrange } from './constellation'
 import { Glow } from './glow'
@@ -31,7 +31,8 @@ import { Titles } from './titles'
 const FOV = 46
 const HOME: View = { target: [-95, 0, 0], dist: 1950, yaw: -1.25, pitch: 0.95 }
 const INK = '#eef2ff'
-const STAY_SECS = 3.0
+/** 自動の旅で各駅にとどまる時間(字幕を読み終えられる長さ)。 */
+const STAY_SECS = 5.5
 /** 年や日付の記事は、どこでも上位に来て名札を占めるので出さない(指せば出る)。 */
 const DATE = /^(紀元前)?\d+(年|月|世紀)/
 
@@ -69,6 +70,7 @@ export class Engine {
   private readonly vec = new THREE.Vector3()
   private links: THREE.LineSegments | null = null
   private linkGain = 0
+  private linkCount = 1
   private sky: Constellation | null = null
   private unsub: () => void = () => {}
   private raf = 0
@@ -86,7 +88,7 @@ export class Engine {
   private gain = 1
   private stay = 0
   private stopView: View | null = null
-  private depart = 0
+  private hop = false
   private pointer: { x: number; y: number } | null = null
   private readonly touches = new Map<number, { x: number; y: number }>()
   private moved = 0
@@ -144,6 +146,7 @@ export class Engine {
     this.applyWeights()
     const sc = s.scene
     if (sc.kind !== 'article') this.sky = null
+    if (sc.kind !== 'route') this.hop = false
     this.clearLinks()
     // パネルに隠れない位置へ、注視点を画面の左へ寄せる。
     this.shiftGoal = sc.kind === 'universe' || this.w < 900 ? 0 : 175
@@ -153,7 +156,7 @@ export class Engine {
       const g = this.atlas.galaxies[sc.gal]
       this.fly({ target: [g.x, g.y, g.z], dist: Math.max(g.r * 3.1, 2), pitch: 0.95 })
     } else if (sc.kind === 'article') this.enterArticle(sc.article)
-    else this.enterStop(sc.route.stops.map(x => x.id), sc.at, p.scene.kind !== 'route')
+    else this.enterRoute(sc, p.scene.kind === 'route' ? p.scene : null)
   }
 
   /** 縦長の画面でも、題や検索欄のある導入の間も、全体が入る距離から眺める。 */
@@ -185,28 +188,38 @@ export class Engine {
     })
   }
 
-  private enterStop(ids: number[], at: number, fresh: boolean): void {
+  private enterRoute(sc: RouteScene, prev: RouteScene | null): void {
+    const stops = stopsOf(sc)
     this.stay = 0
-    const pos = starPosition(this.atlas, ids[at])
-    const g = this.atlas.galaxies[galaxyOf(this.atlas.galaxies, ids[at])]
-    const next = ids[Math.min(at + 1, ids.length - 1)]
-    const to = starPosition(this.atlas, next)
-    // 次の目的地が奥に見える向きから、その星を眺める。
-    const yaw = next === ids[at] ? this.rig.view.yaw : Math.atan2(pos[1] - to[1], pos[0] - to[0]) + 0.35
-    const view = { target: pos, dist: Math.max(6, g.r * 1.1), yaw, pitch: 0.42 }
-    this.stopView = view
-    this.depart = 0
-    if (!fresh) {
-      this.fly(view)
+    this.stopView = null
+    const same = prev?.plan === sc.plan
+    // 次の駅へ進むときだけ、光が線の上を渡っていく。
+    this.hop = same && prev.pick === sc.pick && sc.at > 0 && sc.at === prev.at + 1
+    if (sc.at < 0) {
+      // 道を選び比べている間は、視点を動かさない。
+      if (!same || prev.at >= 0) this.fly(this.wholeRoute(sc))
       return
     }
-    // まず航路の全体を見せる。ひと息おいて、play() が最初の駅へ寄せる。
-    const pts = ids.map(i => starPosition(this.atlas, i))
-    const mid = [0, 1, 2].map(k => pts.reduce((s, p) => s + p[k], 0) / pts.length) as Vec3
+    const here = stops[sc.at]
+    const pos = starPosition(this.atlas, here.id, here.galaxy)
+    const g = this.atlas.galaxies[here.galaxy]
+    const next = stops[Math.min(sc.at + 1, stops.length - 1)]
+    const to = starPosition(this.atlas, next.id, next.galaxy)
+    // 次の目的地が奥に見える向きから、その星を眺める。
+    const yaw = next === here ? this.rig.view.yaw : Math.atan2(pos[1] - to[1], pos[0] - to[0]) + 0.35
+    this.stopView = { target: pos, dist: Math.max(6, g.r * 1.1), yaw, pitch: 0.42 }
+    this.setLinks(here)
+    this.fly(this.stopView)
+  }
+
+  /** すべての道が収まる眺め。 */
+  private wholeRoute(sc: RouteScene): Partial<View> {
+    const pts = sc.plan.options.flatMap(o => o.stops.map(x => starPosition(this.atlas, x.id, x.galaxy)))
+    const mid = [0, 1, 2].map(k => (Math.min(...pts.map(p => p[k])) + Math.max(...pts.map(p => p[k]))) / 2) as Vec3
     const r = Math.max(...pts.map(p => Math.hypot(p[0] - mid[0], p[1] - mid[1], p[2] - mid[2])))
-    this.fly({ target: mid, dist: Math.max(60, r * 2.9), pitch: 0.75 }, () => {
-      this.depart = this.time + 1.3
-    })
+    // 案内と入口に挟まれた、狭い方の幅に合わせる。
+    const room = Math.min(1, (this.w - 2 * this.shiftGoal - (this.w < 900 ? 0 : 340)) / this.h)
+    return { target: mid, dist: Math.max(40, (r * 2.7) / Math.max(0.45, room)), pitch: 0.85 }
   }
 
   private applyWeights(): void {
@@ -214,7 +227,7 @@ export class Engine {
     const { galaxies, macros } = this.atlas
     const other = this.atlas.fields.length - 1
     const focus = scene.kind === 'galaxy' ? scene.gal : scene.kind === 'article' ? scene.article.galaxy : -1
-    const onRoute = scene.kind === 'route' ? new Set(scene.route.stops.map(s => s.galaxy)) : null
+    const onRoute = scene.kind === 'route' ? new Set(stopsOf(scene).map(s => s.galaxy)) : null
     this.stars.setWeights(i => {
       const m = galaxies[i].macro
       const f = m >= 0 ? macros[m].field : other
@@ -236,10 +249,11 @@ export class Engine {
     this.links = null
   }
 
-  private setLinks(a: Article): void {
+  private setLinks(a: Article | Stop): void {
     this.clearLinks()
     const n = a.links.length
     if (!n) return
+    this.linkCount = n
     const pos = new Float32Array(n * 6)
     const col = new Float32Array(n * 6)
     const from = starPosition(this.atlas, a.id, a.galaxy)
@@ -311,6 +325,7 @@ export class Engine {
   /** 1 コマ分だけ時間を進めて描く。 */
   tick(dt: number, now = performance.now()): void {
     this.time += dt
+    this.play(useStore.getState(), dt) // 駅を移ることがあるので、描く状態はこの後に読む
     const s = useStore.getState()
     if (!s.started && !this.calm) this.rig.drift(dt * 0.018)
     this.rig.update(dt)
@@ -320,7 +335,6 @@ export class Engine {
     const up = !s.started ? 0.17 : this.w < 900 && s.scene.kind !== 'universe' ? 0.18 : 0
     this.rise += (up - this.rise) * (1 - Math.exp(-dt * 3))
     this.placeCamera()
-    this.play(s, dt)
 
     // 引くほど星が密に重なるので絞り、銀河ひとつを眺める距離では開く。
     const d = this.rig.view.dist
@@ -330,9 +344,8 @@ export class Engine {
     this.stars.update(this.time, dt, proj, this.dpr, 1)
     if (this.links) {
       this.linkGain += (1 - this.linkGain) * (1 - Math.exp(-dt * 1.2))
-      const n = s.scene.kind === 'article' ? s.scene.article.links.length : 1
       ;(this.links.material as THREE.LineBasicMaterial).opacity =
-        (this.linkGain * Math.min(0.2, 1.3 / Math.sqrt(n))) / this.gain
+        (this.linkGain * Math.min(0.2, 1.3 / Math.sqrt(this.linkCount))) / this.gain
     }
     this.renderer.setRenderTarget(this.glow.target)
     this.renderer.clear()
@@ -361,15 +374,14 @@ export class Engine {
     if (s.scene.kind !== 'route' || !s.playing || this.rig.flying) return
     const v = this.stopView
     if (v && !this.near(v)) {
-      // 全体を眺めているか、利用者が離れたあとに再開した。駅へ寄ってから数え始める。
-      if (this.time >= this.depart) this.fly(v)
+      this.fly(v) // 利用者が離れたあとに再開した。駅へ寄ってから数え始める。
       return
     }
     this.stay += dt
     if (this.stay < STAY_SECS) return
     this.stay = 0
-    const { at, route } = s.scene
-    if (at + 1 < route.stops.length) visitStop(at + 1, true)
+    const { at } = s.scene
+    if (at + 1 < stopsOf(s.scene).length) visitStop(at + 1, true)
     else useStore.setState({ playing: false })
   }
 
@@ -402,7 +414,7 @@ export class Engine {
       this.boxes = this.occupied()
     }
     this.mapFade += ((s.scene.kind === 'article' ? 0 : 1) - this.mapFade) * (1 - Math.exp(-dt * 3))
-    if (s.scene.kind === 'route') this.drawRoute(s, labels)
+    if (s.scene.kind === 'route') this.drawRoute(s.scene, s, labels)
     else if (this.sky) this.drawSky(this.sky, s, labels)
     if (!s.bare) {
       this.drawTrail(s)
@@ -415,7 +427,7 @@ export class Engine {
   /** 画面の道具が占める領域(地図の文字を下に潜らせない)。 */
   private occupied(): number[][] {
     const o = this.root.getBoundingClientRect()
-    return [...document.querySelectorAll('.panel, .search, .legend, .tools, .trail, .welcome h1')].map(e => {
+    return [...document.querySelectorAll('.panel, .entry, .legend, .tools, .trail, .caption, .welcome h1')].map(e => {
       const r = e.getBoundingClientRect()
       return [r.left - o.left, r.top - o.top, r.right - o.left, r.bottom - o.top]
     })
@@ -544,43 +556,70 @@ export class Engine {
     })
   }
 
-  private drawRoute(s: State, labels: Label[]): void {
-    if (s.scene.kind !== 'route') return
+  private drawRoute(sc: RouteScene, s: State, labels: Label[]): void {
     const { ctx } = this
-    const { stops } = s.scene.route
-    const at = s.scene.at
-    const pts = stops.map(x => starPosition(this.atlas, x.id, x.galaxy))
-    for (let i = 1; i < pts.length; i++) {
-      const done = i <= at
-      const color = done ? '#ffe7b0' : '#8fb4ff'
-      this.arc(pts[i - 1], pts[i], color, done ? 0.95 : 0.55, done ? 2.4 : 1.6, !done)
+    const { at } = sc
+    // 選ばなかった道は、出発前だけ薄く見せる。指している道は明るくする。
+    if (at < 0) {
+      sc.plan.options.forEach((o, k) => {
+        if (k === sc.pick) return
+        const lit = s.preview === k
+        const pts = this.placeStops(o.stops)
+        for (let i = 1; i < pts.length; i++) this.arc(pts[i - 1], pts[i], lit ? '#ffffff' : '#8fb4ff', lit ? 0.85 : 0.2, lit ? 1.8 : 1.1)
+        if (lit) this.markStops(o.stops, pts, -1, labels)
+      })
     }
+    const stops = stopsOf(sc)
+    const pts = this.placeStops(stops)
+    const faint = at < 0 && s.preview !== null && s.preview !== sc.pick ? 0.35 : 1
+    const reach = this.hop && at > 0 && this.rig.flying ? this.rig.progress : 1
+    for (let i = 1; i < pts.length; i++) {
+      const done = i < at ? 1 : i === at ? reach : 0
+      if (done < 1) this.arc(pts[i - 1], pts[i], '#8fb4ff', 0.6 * faint, 1.7, done, 1, true)
+      if (done > 0) this.arc(pts[i - 1], pts[i], '#ffe7b0', 0.95, 2.4, 0, done)
+    }
+    this.markStops(stops, pts, at, labels)
+    if (reach < 1) {
+      const p = this.project(onArc(pts[at - 1], pts[at], reach))
+      if (p.depth > 0) spark(ctx, p.x, p.y, 8, '#ffe7b0', 1)
+    } else if (at < 0 && !this.calm) {
+      // 出発前: 小さな光が道をなぞり、進む向きを示す。
+      const t = (this.time * 0.55) % (pts.length - 1 + 0.8)
+      const i = Math.floor(t)
+      if (i < pts.length - 1) {
+        const p = this.project(onArc(pts[i], pts[i + 1], t - i))
+        if (p.depth > 0) spark(ctx, p.x, p.y, 4.5, '#ffe7b0', 0.95 * faint)
+      }
+    }
+  }
+
+  private placeStops(stops: Stop[]): Vec3[] {
+    return stops.map(x => starPosition(this.atlas, x.id, x.galaxy))
+  }
+
+  private markStops(stops: Stop[], pts: Vec3[], at: number, labels: Label[]): void {
     stops.forEach((x, i) => {
       const p = this.project(pts[i])
       if (p.depth <= 0) return
       const here = i === at
-      spark(ctx, p.x, p.y, here ? 7 : 4.6, fieldOf(this.atlas, x.galaxy).color, 1)
-      if (here) ring(ctx, p.x, p.y, 15 + (this.calm ? 0 : Math.sin(this.time * 1.6) * 1.2), INK, 0.7)
+      const hot = useStore.getState().hover
+      spark(this.ctx, p.x, p.y, here ? 7 : 4.6, fieldOf(this.atlas, x.galaxy).color, 1)
+      if (here) ring(this.ctx, p.x, p.y, 15 + (this.calm ? 0 : Math.sin(this.time * 1.6) * 1.2), INK, 0.7)
+      else if (hot?.kind === 'stop' && hot.index === i) ring(this.ctx, p.x, p.y, 11, INK, 0.8)
       labels.push({
-        key: `r${i}-${x.id}`, text: x.title, x: p.x, y: p.y + (here ? 34 : 21), size: here ? 21 : 14.5,
-        color: here ? '#ffffff' : '#dbe5ff', alpha: 1, rank: 1e6 - Math.abs(i - at), weight: 600,
+        key: `r-${x.id}`, text: x.title, x: p.x, y: p.y + (here ? 34 : 21), size: here ? 21 : 15,
+        color: here ? '#ffffff' : '#dbe5ff', alpha: 1, rank: 1e6 - Math.abs(i - Math.max(at, 0)), weight: 600,
       })
     })
   }
 
-  /** 2 つの星を結ぶ、少し持ち上がった弧。 */
-  private arc(a: Vec3, b: Vec3, color: string, alpha: number, width: number, dashed: boolean): void {
+  /** 2 つの星を結ぶ弧の、t0 から t1 まで。 */
+  private arc(a: Vec3, b: Vec3, color: string, alpha: number, width: number, t0 = 0, t1 = 1, dashed = false): void {
     const { ctx } = this
-    const lift = Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) * 0.13
     ctx.beginPath()
     let pen = false
     for (let k = 0; k <= 64; k++) {
-      const t = k / 64
-      const p = this.project([
-        a[0] + (b[0] - a[0]) * t,
-        a[1] + (b[1] - a[1]) * t,
-        a[2] + (b[2] - a[2]) * t + lift * 4 * t * (1 - t),
-      ])
+      const p = this.project(onArc(a, b, t0 + ((t1 - t0) * k) / 64))
       if (p.depth <= 0.05) {
         pen = false
         continue
@@ -609,7 +648,7 @@ export class Engine {
   private drawTrail(s: State): void {
     if ((s.scene.kind !== 'universe' && s.scene.kind !== 'galaxy') || s.trail.length === 0) return
     const pts = s.trail.map(t => starPosition(this.atlas, t.id, t.galaxy))
-    for (let i = 1; i < pts.length; i++) this.arc(pts[i - 1], pts[i], '#ffd9a0', 0.42, 1.1, false)
+    for (let i = 1; i < pts.length; i++) this.arc(pts[i - 1], pts[i], '#ffd9a0', 0.42, 1.1)
     for (const q of pts) {
       const p = this.project(q)
       if (p.depth > 0) spark(this.ctx, p.x, p.y, 2.6, '#ffe7b0', 0.9)
@@ -618,7 +657,7 @@ export class Engine {
 
   private drawHover(s: State): void {
     const h = s.hover
-    if (!h || h.kind === 'node') return
+    if (!h || h.kind === 'node' || h.kind === 'stop') return
     const g = this.atlas.galaxies[h.gal]
     if (h.kind === 'star') {
       const p = this.project(starPosition(this.atlas, h.id, h.gal))
@@ -651,7 +690,16 @@ export class Engine {
       }
       return best >= 0 ? { kind: 'node', index: best, x, y } : null
     }
-    if (s.scene.kind === 'route') return null
+    if (s.scene.kind === 'route') {
+      let best = -1
+      let bd = 26
+      stopsOf(s.scene).forEach((stop, i) => {
+        const p = this.project(starPosition(atlas, stop.id, stop.galaxy))
+        const d = Math.min(Math.hypot(p.x - x, p.y - y), Math.hypot((p.x - x) * 0.35, (p.y + 16 - y) * 1.5))
+        if (p.depth > 0 && d < bd) [best, bd] = [i, d]
+      })
+      return best >= 0 ? { kind: 'stop', index: best, x, y } : null
+    }
     let galaxy = -1
     let gd = Infinity
     const near: { i: number; depth: number }[] = []
@@ -708,7 +756,8 @@ export class Engine {
       if (this.sky && !twice && !this.onCenter(this.sky, x, y)) deselect()
       return
     }
-    if (h.kind === 'node' && this.sky) void choose(this.sky.article.related[h.index].id)
+    if (h.kind === 'stop') visitStop(h.index)
+    else if (h.kind === 'node' && this.sky) void choose(this.sky.article.related[h.index].id)
     else if (h.kind === 'star') void choose(h.id)
     else if (h.kind === 'galaxy') openGalaxy(h.gal)
   }
@@ -723,7 +772,6 @@ export class Engine {
     const perPx = (): number => (2 * Math.tan((FOV * Math.PI) / 360)) / this.h
     // 利用者が視点を動かしたら自動再生は止める(勝手に視点を戻さない)。
     const begin = (): void => {
-      this.depart = 0
       useStore.setState({ started: true, playing: false })
       // 飛んでいる途中で触れられたら、到着を待たずに星座を集める。
       if (this.sky?.born === Infinity) this.sky.born = this.time
@@ -788,7 +836,10 @@ export class Engine {
       const move: Record<string, [number, number]> = {
         ArrowLeft: [40, 0], ArrowRight: [-40, 0], ArrowUp: [0, 40], ArrowDown: [0, -40],
       }
+      const { scene } = useStore.getState()
       if (e.key === 'Escape') stepBack()
+      else if (scene.kind === 'route' && e.key === 'ArrowRight') visitStop(scene.at + 1)
+      else if (scene.kind === 'route' && e.key === 'ArrowLeft') visitStop(scene.at - 1)
       else if (e.key === '+' || e.key === ';') this.rig.zoom(0.8)
       else if (e.key === '-') this.rig.zoom(1.25)
       else if (move[e.key] && document.activeElement === document.body) this.rig.rotate(...move[e.key])
@@ -797,6 +848,16 @@ export class Engine {
 }
 
 // ---- 描画の小道具 -----------------------------------------------------------
+
+/** 2 つの星を結ぶ、少し持ち上がった弧の上の点(t = 0〜1)。 */
+function onArc(a: Vec3, b: Vec3, t: number): Vec3 {
+  const lift = Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) * 0.13
+  return [
+    a[0] + (b[0] - a[0]) * t,
+    a[1] + (b[1] - a[1]) * t,
+    a[2] + (b[2] - a[2]) * t + lift * 4 * t * (1 - t),
+  ]
+}
 
 function ramp(x: number, a: number, b: number): number {
   const t = Math.min(1, Math.max(0, (x - a) / (b - a)))

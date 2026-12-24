@@ -6,9 +6,10 @@ import { loadAtlas } from '@/data/atlas'
 import { Engine } from '@/space/engine'
 import { useStore } from '@/state/store'
 import { followUrl, toggleBare } from '@/state/voyage'
-import { Dock, Legend, Tip, Welcome } from '@/ui/Hud'
+import { Entry, Welcome } from '@/ui/Entry'
+import { Dock, Legend, Tip } from '@/ui/Hud'
 import { Panel } from '@/ui/Panel'
-import { Search } from '@/ui/Search'
+import { Caption } from '@/ui/Route'
 
 export default function App() {
   const space = useRef<HTMLDivElement>(null)
@@ -48,11 +49,11 @@ export default function App() {
       <div className="space" ref={space} />
       {atlas && !bare && (
         <>
-          {!started && <Welcome atlas={atlas} />}
-          <Search />
+          {started ? <Entry atlas={atlas} /> : <Welcome atlas={atlas} />}
           <Legend atlas={atlas} />
           <Panel />
           <Dock atlas={atlas} />
+          <Caption />
           <Tip atlas={atlas} />
         </>
       )}

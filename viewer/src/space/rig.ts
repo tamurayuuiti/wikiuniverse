@@ -67,13 +67,15 @@ export function planFlight(from: View, to: View): Flight {
   }
 }
 
+/** 飛行時間の割合 t で、目的地までの横移動をどこまで終えているか。 */
+const travel = (t: number): number => ease(clamp((t - 0.12) / 0.66, 0, 1))
+
 export function flightAt(f: Flight, t: number): View {
   if (t >= 1) return f.to
   const e = ease(clamp(t, 0, 1))
   const mix = (a: number, b: number): number => a + (b - a) * e
   // 引いている間に横へ移動し、寄るときには目的地が画面の中央にある。
-  const m = ease(clamp((t - 0.12) / 0.66, 0, 1))
-  const w = f.lift > 0 ? m : e
+  const w = f.lift > 0 ? travel(t) : e
   const [a, b] = [f.from.target, f.to.target]
   return {
     target: [a[0] + (b[0] - a[0]) * w, a[1] + (b[1] - a[1]) * w, a[2] + (b[2] - a[2]) * w],
@@ -97,6 +99,11 @@ export class Rig {
 
   get flying(): boolean {
     return this.flight !== null
+  }
+
+  /** 飛行の横移動の進み具合(飛んでいなければ 1)。 */
+  get progress(): number {
+    return this.flight ? travel(this.t) : 1
   }
 
   flyTo(to: Partial<View>, onArrive?: () => void, instant = false): void {

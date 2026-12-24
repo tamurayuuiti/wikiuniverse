@@ -9,12 +9,13 @@
 # - 関連度 = 共通のリンク先・リンク元を希少さで重みづけた和(Adamic-Adar)を
 #   相手の規模で割り、相互リンクを優遇したもの。年や一覧など「交差点」の
 #   記事は、誰とでも縁があるので関連・航路から外す。
-# - 航路は幅優先の最短経路。同じ長さの経路が複数あれば、有名すぎる記事を
-#   避けた道を選ぶ(その方が道のりに意味が出る)。交差点を避けると道が無い
+# - 航路の基本は幅優先の最短経路。同じ長さの経路が複数あれば、有名すぎる
+#   記事を避けた道を選ぶ(その方が道のりに意味が出る)。交差点を避けると道が無い
 #   ときに限り、交差点も通る。
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -26,8 +27,15 @@ from . import naming
 RELATED = 14
 # これより多く参照される記事は、共通点としての情報がほとんど無い。
 SHARED_CAP = 20_000
-# 寄り道の航路で通らない記事の被リンク数。
-SCENIC_CAP = 600
+# 航路の選択肢: 最短と重ならない別の道の数。
+ALTERNATIVES = 2
+# 静かな道で通らない記事の被リンク数(道が無ければ順に緩める)。
+QUIET_CAPS = (150, 600, 5000)
+# 話題をつたう道の探索幅と、両端それぞれからの深さ。
+BEAM = 4000
+NEAR_DEPTH = 3
+# 各駅で見せる、ほかの行き先の数。
+STOP_LINKS = 60
 
 
 def _gather(ptr, idx, nodes):
@@ -60,6 +68,8 @@ class Atlas:
         self.t_off, self.n_off = np.load(d / "titles_off.npy"), np.load(d / "norm_off.npy")
         self.t_buf = np.memmap(d / "titles.txt", np.uint8, "r")
         self.norm = b"\n" + (d / "norm.txt").read_bytes()
+        with open(Path(root) / "universe.json", encoding="utf-8") as f:
+            self.macro = np.array([g["macro"] for g in json.load(f)["galaxies"]])
         self.n = len(self.galaxy)
         self.indeg = np.diff(self.in_ptr)
         self.outdeg = np.diff(self.out_ptr)
@@ -224,29 +234,110 @@ class Atlas:
         dist[v], cost[v], back[v] = level, c, u
         return v
 
-    def route(self, a: int, b: int, scenic: bool = False) -> dict | None:
-        """a から b へ、本文リンクだけをたどる最短の道。"""
+    def routes(self, a: int, b: int) -> list[dict]:
+        """a から b へ、本文リンクだけをたどる道の選択肢(先頭が最短)。
+
+        short 最短 / alt* 最短と途中の記事が重ならない別の道 /
+        near 話題の飛び移りが少ない道 / quiet 有名な記事を通らない道。
+        """
         a, b = self.check(a), self.check(b)
         if a == b:
-            return {"stops": [self.brief(a)], "scenic": scenic}
-        for cap in ((SCENIC_CAP, 5000, None) if scenic else (None,)):
-            ok = ~self.cross
-            if cap:
-                ok = ok & (self.indeg <= cap)
-            path = self._route(a, b, ok)
-            if path is None and not cap:
-                path = self._route(a, b, np.ones(self.n, bool))
+            raise ValueError("出発地と目的地が同じです")
+        ok = ~self.cross
+        first = self._route(a, b, ok)
+        if first is None:   # 交差点を避けると道が無い
+            ok = np.ones(self.n, bool)
+            first = self._route(a, b, ok)
+            if first is None:
+                return []
+        found = [("short", first)]
+        rest = ok.copy()
+        for k in range(ALTERNATIVES):
+            rest[found[-1][1][1:-1]] = False
+            path = self._route(a, b, rest, direct=False)
+            if path is None or len(path) > len(first) + 1:
+                break
+            found.append((f"alt{k + 1}", path))
+        found.append(("near", self._near(a, b, ok)))
+        for cap in QUIET_CAPS:
+            path = self._route(a, b, ok & (self.indeg <= cap), direct=False)
             if path:
-                stops = []
-                for k, i in enumerate(path):
-                    s = self.brief(i)
-                    if k:
-                        s["mutual"] = bool(np.isin(path[k - 1], self.outs(i)))
-                    stops.append(s)
-                return {"stops": stops, "scenic": scenic}
+                found.append(("quiet", path))
+                break
+        out, seen = [], set()
+        for key, path in found:
+            if path and tuple(path) not in seen:
+                seen.add(tuple(path))
+                out.append({"key": key, "stops": self._stops(path)})
+        return out
+
+    def _stops(self, path) -> list[dict]:
+        stops = []
+        for k, i in enumerate(path):
+            out = self.outs(i)
+            show = out[~self.cross[out]]
+            show = show[np.argsort(-self.indeg[show], kind="stable")][:STOP_LINKS]
+            s = {**self.brief(i), "out": int(len(out)), "links": show.tolist()}
+            if k:
+                s["mutual"] = bool(np.isin(path[k - 1], out))
+            stops.append(s)
+        return stops
+
+    def _step(self, u, v):
+        """記事 u → v の「話題の飛び」の大きさ。"""
+        gu, gv = self.galaxy[u], self.galaxy[v]
+        jump = np.where(gu == gv, 0.0, np.where(self.macro[gu] == self.macro[gv], 1.5, 4.0))
+        return 2.0 + jump + 0.35 * np.log2(4.0 + self.indeg[v])
+
+    def _near(self, a, b, ok) -> list[int] | None:
+        """話題の飛びの合計が小さい道。両端から、安い順に BEAM 件ずつ広げる。"""
+        def spread(ptr, idx, start, forward):
+            levels = [(np.array([start]), np.zeros(1), np.array([-1]))]
+            for _ in range(NEAR_DEPTH):
+                node, cost, _p = levels[-1]
+                v, own = _gather(ptr, idx, node)
+                m = ok[v] | (v == a) | (v == b)
+                v, own = v[m], own[m]
+                if len(v) == 0:
+                    break
+                c = cost[own] + (self._step(node[own], v) if forward
+                                 else self._step(v, node[own]))
+                o = np.lexsort((own, c, v))
+                v, own, c = v[o], own[o], c[o]
+                first = np.ones(len(v), bool)
+                first[1:] = v[1:] != v[:-1]
+                v, own, c = v[first], own[first], c[first]
+                if len(v) > BEAM:
+                    keep = np.sort(np.argsort(c, kind="stable")[:BEAM])
+                    v, own, c = v[keep], own[keep], c[keep]
+                levels.append((v, c, own))
+            return levels
+
+        def trace(levels, depth, at):
+            path = []
+            while depth >= 0:
+                path.append(int(levels[depth][0][at]))
+                at = int(levels[depth][2][at])
+                depth -= 1
+            return path
+        f = spread(self.out_ptr, self.out_idx, a, True)
+        r = spread(self.in_ptr, self.in_idx, b, False)
+        meets = []
+        for i, (fv, fc, _x) in enumerate(f):
+            for j, (rv, rc, _y) in enumerate(r):
+                _v, x, y = np.intersect1d(fv, rv, assume_unique=True, return_indices=True)
+                if i + j < 2 or len(x) == 0:
+                    continue
+                k = int(np.argmin(fc[x] + rc[y]))
+                meets.append((float(fc[x[k]] + rc[y[k]]), i, j, int(x[k]), int(y[k])))
+        for _c, i, j, x, y in sorted(meets):
+            path = trace(f, i, x)[::-1] + trace(r, j, y)[1:]
+            if len(set(path)) == len(path):
+                return path
         return None
 
-    def _route(self, a, b, ok):
+    def _route(self, a, b, ok, direct=True):
+        """幅優先の最短路。direct=False なら a → b の直接のリンクは使わない。"""
         ok = ok.copy()
         ok[[a, b]] = True
         df, db = np.full(self.n, -1, np.int8), np.full(self.n, -1, np.int8)
@@ -266,6 +357,11 @@ class Atlas:
                 lb += 1
                 fb = self._grow(self.in_ptr, self.in_idx, fb, cb, db, lb, ok, pb)
                 new = fb
+            if not direct:
+                if lf == 1:
+                    df[b] = -1
+                if lb == 1:
+                    db[a] = -1
             meet = new[(df[new] >= 0) & (db[new] >= 0)]
             if len(meet):
                 # 出会った節の費用は両側で数えているので 1 回分を引く。
@@ -282,10 +378,15 @@ class Atlas:
         return None
 
     # ---- 出会い
-    def picks(self, k: int = 6, seed: int | None = None) -> list[dict]:
-        """行き先の候補: ほどほどに知られた記事を、銀河が偏らないように選ぶ。"""
+    def picks(self, k: int = 6, seed: int | None = None,
+              known: bool = False) -> list[dict]:
+        """行き先の候補: ほどほどに知られた記事を、銀河が偏らないように選ぶ。
+
+        known = 誰でも知っていそうな記事に絞る(航路の両端に使う)。
+        """
+        lo, hi = (900, 12_000) if known else (60, 4000)
         rng = np.random.default_rng(seed)
-        ok = np.flatnonzero((self.indeg >= 60) & (self.indeg <= 4000)
+        ok = np.flatnonzero((self.indeg >= lo) & (self.indeg <= hi)
                             & (self.outdeg >= 25) & ~self.cross & self.pickable)
         if len(ok) == 0:
             ok = np.arange(self.n)
