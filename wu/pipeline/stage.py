@@ -39,6 +39,7 @@ class Ctx:
     params: このステージ用に解決済みのパラメータ(既定 < 設定 < --set)。
     shared: 実行全体で共有する解決キー(run/galaxy_tag/macro_tag/tag/dump_date 等)。
             成果物キーの path 解決は {**shared, **params} を使う。
+    force: --force の指定(使うのは edges。チェックポイントを使わず最初から作り直す)。
     """
 
     dirs: Dirs

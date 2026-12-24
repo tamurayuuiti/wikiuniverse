@@ -11,7 +11,8 @@
   4. セルフループを除去し、(src, dst) int32 ペアを edges_ns0.bin へ追記
 
 チェックポイント付き: (処理し終えた行の終わりの、解凍後オフセット)が永続化されるため、
-中断した実行は gzip ストリームの高速送りから再開できる。
+中断した実行は gzip ストリームの高速送りから再開できる。force=True は記録を使わず、
+最初から作り直す。
 """
 from __future__ import annotations
 
@@ -64,7 +65,8 @@ def _target_table(lt_hash, all_h, all_pid, rd_from, rd_final) -> np.ndarray:
 
 
 def build_edges(pagelinks_gz: str, parsed_dir: str, out_bin: str, ckpt_path: str,
-                chunk_bytes: int = 1 << 24, log_every: float = 30.0):
+                chunk_bytes: int = 1 << 24, log_every: float = 30.0,
+                force: bool = False):
     t0 = time.time()
     z = np.load(os.path.join(parsed_dir, "ns0_all_hashes.npz"))
     all_h, all_pid = z["hashes"], z["page_ids"]
@@ -73,6 +75,8 @@ def build_edges(pagelinks_gz: str, parsed_dir: str, out_bin: str, ckpt_path: str
     rd = np.load(os.path.join(parsed_dir, "rd_map.npz"))
     rd_from, rd_final = rd["rd_from"], rd["rd_final"]
 
+    if force and os.path.exists(ckpt_path):     # 先に消す: 途中で止まっても、前回の記録を信じない
+        os.remove(ckpt_path)
     ck = read_json(ckpt_path, None)
     counters = {
         "rows_total": 0, "from_non_ns0": 0, "src_is_redirect": 0, "src_not_article": 0,
