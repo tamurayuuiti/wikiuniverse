@@ -79,6 +79,7 @@ import os
 import random
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -237,11 +238,16 @@ def prep_is_fresh(pp: dict, memb_path: str, edges_path: str) -> bool:
             and meta.get("sources") == _source_stamp(memb_path, edges_path))
 
 
+TOP_W = (1 << 22) - 1    # 1 つの記事から 1 つの銀河へのエッジ数の上限(銀河の記事数以下)
+
+
 def _top_neighbours(keys: np.ndarray, n: int, G: int, rows: int = 200_000):
     """整列した「記事 × G + 相手の銀河」の列 → (上位 2 つの銀河, そのエッジ数, 記事ごとの合計)。
 
     エッジ数の多い順、同数なら銀河番号の小さい順。記事 rows 件ずつ数える。
     """
+    if G > 1 << 20:
+        raise RuntimeError(f"銀河が多すぎます({G:,} > {1 << 20:,})")
     near_g = np.full((n, 2), -1, np.int32)
     near_w = np.zeros((n, 2), np.int32)
     total = np.zeros(n, np.int32)
@@ -253,8 +259,10 @@ def _top_neighbours(keys: np.ndarray, n: int, G: int, rows: int = 200_000):
         first = np.flatnonzero(np.append(True, part[1:] != part[:-1]))
         w = np.diff(np.append(first, len(part)))
         u, g = np.divmod(part[first], G)
-        o = np.lexsort((g, -w, u))
-        u, g, w = u[o], g[o], w[o]
+        # (記事, エッジ数の多い順, 銀河番号)を 1 つの整数に詰めて並べる(18 + 22 + 20 bit 以内)
+        key = ((u - s) << 42) | ((TOP_W - w) << 20) | g
+        key.sort()
+        u, w, g = (key >> 42) + s, TOP_W - ((key >> 20) & TOP_W), key & ((1 << 20) - 1)
         head = np.flatnonzero(np.append(True, u[1:] != u[:-1]))
         near_g[u[head], 0], near_w[u[head], 0] = g[head], w[head]
         second = head[np.diff(np.append(head, len(u))) > 1] + 1
@@ -473,12 +481,12 @@ def cmd_merge(dirs: Dirs, lay_dir: str, memb: np.ndarray, n: int, G: int):
     ends = np.searchsorted(memb[order], np.arange(G), side="right")
     article_ids = np.load(dirs.article_ids)
     P = np.empty((n, 3), np.float32)
-    for g in range(G):
-        members = order[starts[g]:ends[g]]
-        if len(members) == 0:
-            continue
-        sh = np.load(os.path.join(shard_dir, f"gal_{g:06d}.npy"))
-        P[members] = sh
+    some = np.flatnonzero(ends > starts)
+    # 書いた直後の小さなファイルは、開くたびに(ウイルス検査などで)待たされるので並べて読む
+    with ThreadPoolExecutor(16) as pool:
+        shards = pool.map(np.load, [os.path.join(shard_dir, f"gal_{g:06d}.npy") for g in some])
+        for g, sh in zip(some, shards):
+            P[order[starts[g]:ends[g]]] = sh
     import pyarrow as pa
     import pyarrow.parquet as pq
     pq.write_table(pa.table({
