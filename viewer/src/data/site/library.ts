@@ -17,6 +17,9 @@ import type { Rule, Two } from './route.ts'
 import { Shelf } from './shelf.ts'
 import type { Read } from './shelf.ts'
 
+/** 読めるデータの形式の版(wu/atlas/site.py の FORMAT と揃える)。 */
+export const FORMAT = 3
+
 export interface Head {
   format: number
   version: string

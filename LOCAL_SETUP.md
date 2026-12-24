@@ -245,6 +245,31 @@ python -m wu --base data/next run catalog layout_global layout_local publish sit
 - 前回の生成物のうち使うのは `parsed/article_ids.npy` と `community/full/membership_res1.npy` だけ。
 - 入れ替えるときは `wu serve` を止める(稼働中は索引を開いたままのため)。
 
+### 静的サイトを公開する(GitHub Pages)
+
+公開は、手動で動かす `.github/workflows/publish.yml` が行う。画面は main からその場でビルドし、
+データは Release の `site-data.tar` から取り出す(512 MB を Git の履歴に入れないため)。
+
+最初の 1 回だけ、GitHub の Settings → Pages で Source を「GitHub Actions」にする。
+
+データを Release に置く(**この時点で誰でもダウンロードできる**。タグはダンプの日付):
+
+```powershell
+tar -cf data/site-data.tar -C data/site site.json d
+gh release create data-20261201 data/site-data.tar --title "静的サイトのデータ(2026-12-01 版)" --notes-file viewer/public/license.txt --latest=false
+```
+
+公開する(実行すると、確認なしでサイトが差し替わる):
+
+```powershell
+gh workflow run publish.yml -f data=data-20261201
+```
+
+- 画面だけを直したときは、main へ入れてから、同じタグで公開し直す。
+- 前のデータに戻すときは、前のタグを指定する。画面が読める形式と違うデータや、欠けたデータは、
+  公開の直前の確認(`viewer/tests/site.ready.ts`)で止まり、サイトは前のまま残る。
+- GitHub Pages の制限: サイト全体で 1 GB、通信量の目安は月 100 GB。1 回の訪問で読むのは約 6〜8 MB。
+
 ### run の命名と採用
 
 - run 名 = `data/layout/` 直下のディレクトリ名。**規約: `<YYYYMMDD>_<slug>`**

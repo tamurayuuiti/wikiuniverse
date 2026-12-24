@@ -519,8 +519,10 @@ python -m wu serve --site                 # 公開先と同じ条件で確かめ
   残り(計約 4 MB)は眺めている間に届く。下位バイトは、画面上のずれが見えるほど近づいた
   銀河の分だけを後から読む(`space/engine.ts` の `BLUR`)。
 
-公開する場所が決まったら、画面のビルドのときに環境変数 `SITE_URL`(末尾は `/`)を渡すと、
-共有したときの画像(`viewer/public/share.jpg`)とページの URL が見出しに入る。
+GitHub Pages への公開は、手動で動かす `.github/workflows/publish.yml` で行う(手順は
+LOCAL_SETUP.md §6)。ほかの場所へ置くときは、画面のビルドのときに環境変数 `SITE_URL`
+(末尾は `/`)を渡すと、共有したときの画像(`viewer/public/share.jpg`)とページの URL が
+見出しに入る。
 出典とライセンスの表示は、画面の「このサイトについて」(`viewer/src/ui/About.tsx`)と、データと
 一緒に配る `viewer/public/license.txt` にある(変えるときは両方を直す)。使用している
 ソフトウェアの著作権表示 `third-party.txt` は、ビルドのときに作る。

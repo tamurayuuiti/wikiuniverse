@@ -12,12 +12,12 @@ import { SCHEMA_VERSION, UNPLACED, byBrightness, galaxyOf } from '../atlas.ts'
 import type { Atlas, Galaxy, Universe } from '../atlas.ts'
 import { inflate } from './codec.ts'
 import { parseIndeg } from './graph.ts'
+import { FORMAT } from './library.ts'
 import type { Head } from './library.ts'
 import { get, reader } from './net.ts'
 import type { Read } from './shelf.ts'
 import type { Answer, Ask, Method } from './worker.ts'
 
-const FORMAT = 3
 /** 間の星がこの数までの銀河は、間も含めて 1 回で読む。 */
 const FINE_GAP = 1000
 const RETRY_MS = 10_000
