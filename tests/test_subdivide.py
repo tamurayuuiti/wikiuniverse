@@ -69,6 +69,14 @@ def main():
     np.save(os.path.join(rfl._full_dir(prev), "membership_res1.npy"), memb0)
     rfl.cmd_detect(dirs, [1.0], force=True, start=str(prev.base))
     assert mod() >= cold - 1e-9, (mod(), cold)
+
+    # 計算中は番号を振り直すが、出力は元の記事の並び: 元のグラフで数え直しても同じ値になる
+    def recount():
+        E = np.fromfile(os.path.join(dirs.graph, "edges_undirected_unique.bin"),
+                        np.int32).reshape(-1, 2)
+        memb = np.load(os.path.join(outdir, "membership_res1.npy"))
+        return rfl._build_graph(len(ids), E).modularity(memb.tolist())
+    assert abs(recount() - mod()) < 1e-9, (recount(), mod())
     np.save(prev.article_ids, ids[old])                     # 記事表と分け方の件数が食い違う
     try:
         rfl.cmd_detect(dirs, [1.0], force=True, start=str(prev.base))

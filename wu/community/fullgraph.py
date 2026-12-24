@@ -222,7 +222,7 @@ def cmd_dedup(dirs: Dirs, chunk: int = 10_000_000, edges_in: str = "edges_ns0.bi
 
 # ------------------------------------------------------------------ detect --
 
-def _start_from(prev: Dirs, tag: str, article_ids: np.ndarray) -> list[int]:
+def _start_from(prev: Dirs, tag: str, article_ids: np.ndarray) -> np.ndarray:
     """前回の生成物の分け方を、今回の記事の並びへ写す(前回に無い記事は単独にする)。"""
     ids = np.load(prev.article_ids)
     memb = np.load(prev.community_full / f"membership_{tag}.npy")
@@ -235,11 +235,30 @@ def _start_from(prev: Dirs, tag: str, article_ids: np.ndarray) -> list[int]:
     start = np.where(known, memb[at], int(memb.max()) + 1 + np.arange(len(at)))
     print(f"[detect] 前回の分け方({prev.base})から始める: "
           f"前回からある記事 {int(known.sum()):,} / 新しい記事 {int((~known).sum()):,}")
-    return np.unique(start, return_inverse=True)[1].tolist()
+    return np.unique(start, return_inverse=True)[1]
+
+
+def _by_community(E: np.ndarray, memb: np.ndarray):
+    """同じコミュニティの記事が隣り合うように番号を振り直す。(新番号 → 元の番号, 辺)
+
+    番号の近い記事どうしがつながるので、検出中のメモリの参照がキャッシュに収まりやすい。
+    """
+    size = np.bincount(memb)
+    place = np.empty(len(size), np.int64)
+    place[np.argsort(-size, kind="stable")] = np.arange(len(size))
+    order = np.argsort(place[memb], kind="stable")
+    rank = np.empty(len(memb), np.int32)
+    rank[order] = np.arange(len(memb), dtype=np.int32)
+    keys = np.empty(len(E), np.int64)
+    for i in range(0, len(E), 10_000_000):
+        blk = rank.take(np.asarray(E[i : i + 10_000_000]))
+        keys[i : i + len(blk)] = (blk.min(axis=1).astype(np.int64) << SHIFT) | blk.max(axis=1)
+    keys.sort()
+    return order, np.stack([keys >> SHIFT, keys & ((1 << SHIFT) - 1)], axis=1).astype(np.int32)
 
 
 def cmd_detect(dirs: Dirs, resolutions, max_edges: int = 0, seed: int = SEED,
-               force: bool = False, n_iterations: int = 3,
+               force: bool = False, n_iterations: int = 0,
                objective: str = "modularity", edges_name: str | None = None,
                suffix: str = "", start: str | None = None):
     outdir = _full_dir(dirs)
@@ -256,11 +275,19 @@ def cmd_detect(dirs: Dirs, resolutions, max_edges: int = 0, seed: int = SEED,
         todo.append((res, tag, p))
     if not todo:
         return
-    total = len(E) if not max_edges else min(max_edges, len(E))
+    n_total = len(E)
+    total = n_total if not max_edges else min(max_edges, n_total)
     if max_edges:
-        print(f"[detect] SMOKE MODE: using first {total:,} of {len(E):,} edges")
+        print(f"[detect] SMOKE MODE: using first {total:,} of {n_total:,} edges")
     t0 = time.time()
-    g = _build_graph(n, E[:total])
+    E = E[:total]
+    n_iterations = n_iterations or (2 if start else 3)    # 前回から始めれば、早く落ち着く
+    inits, order = {}, None
+    if start:
+        inits = {tag: _start_from(Dirs(start), tag, article_ids) for _, tag, _ in todo}
+        order, E = _by_community(E, inits[todo[0][1]])
+    g = _build_graph(n, E)
+    del E
     print(f"[detect] graph built: {g.vcount():,} nodes {g.ecount():,} edges "
           f"({time.time()-t0:.0f}s)", flush=True)
 
@@ -268,11 +295,13 @@ def cmd_detect(dirs: Dirs, resolutions, max_edges: int = 0, seed: int = SEED,
     meta = read_json(detect_meta_path, {}) or {"runs": {}}
     for res, tag, p in todo:
         t1 = time.time()
-        init = _start_from(Dirs(start), tag, article_ids) if start else None
+        init = inits[tag][order].tolist() if start else None
         random.seed(seed)
         cl = g.community_leiden(objective, resolution=res, n_iterations=n_iterations,
                                 initial_membership=init)
         memb = np.asarray(cl.membership, dtype=np.int32)
+        if order is not None:       # 番号を元の記事の並びへ戻す
+            memb[order] = memb.copy()
         np.save(p, memb)
         sizes = np.bincount(memb)
         info = {
@@ -292,7 +321,7 @@ def cmd_detect(dirs: Dirs, resolutions, max_edges: int = 0, seed: int = SEED,
         print(f"[detect] res={tag}: C={info['n_communities']:,} "
               f"mod={info['modularity']:.4f} largest={info['largest_comm_share']:.3f} "
               f"singletons={info['n_singleton_comms']} ({info['secs']}s)")
-    meta.update({"graph": {"n_nodes": int(n), "n_edges_total": int(len(E))},
+    meta.update({"graph": {"n_nodes": int(n), "n_edges_total": n_total},
                  "versions": _versions(), "updated_at": _now()})
     write_json(detect_meta_path, meta)
     del g
