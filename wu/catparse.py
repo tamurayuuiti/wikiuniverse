@@ -22,7 +22,7 @@ from collections import Counter
 
 import numpy as np
 
-from .dumpio import map_chunks, read_json, stream_decompressed, write_json
+from .dumpio import map_chunks, read_json, stream_lines, write_json
 from .sqlparse import unescape
 from .stats import compact_lookup
 
@@ -59,8 +59,8 @@ def build_category_artifacts(catlinks_gz: str, linktarget_gz: str, parsed_dir: s
     article_ids = np.load(os.path.join(parsed_dir, "article_ids.npy"))
 
     # ---- pass A: linktarget ns14 -> categories table + dense lt_id->cat_id
-    chunks = (c for _, c in stream_decompressed(linktarget_gz, chunk_bytes))
-    _, lt_ids, cat_titles = zip(*map_chunks(_category_targets, chunks))
+    _, lt_ids, cat_titles = zip(*map_chunks(_category_targets,
+                                            stream_lines(linktarget_gz, chunk_bytes)))
     lt_ids = np.concatenate(lt_ids)
     cat_titles = [t for part in cat_titles for t in part]
     K = len(lt_ids)
@@ -81,9 +81,8 @@ def build_category_artifacts(catlinks_gz: str, linktarget_gz: str, parsed_dir: s
     counters = {"rows": 0, "type_page": 0, "type_subcat": 0, "type_file": 0,
                 "cl_from_not_article": 0, "target_not_category": 0, "pairs_kept": 0}
     idx_of = compact_lookup(article_ids)
-    chunks = (c for _, c in stream_decompressed(catlinks_gz, chunk_bytes))
     with open(out_bin, "wb") as fout:
-        for kinds, page in map_chunks(_category_links, chunks):
+        for kinds, page in map_chunks(_category_links, stream_lines(catlinks_gz, chunk_bytes)):
             counters["rows"] += kinds.total()
             for k in ("page", "subcat", "file"):
                 counters[f"type_{k}"] += kinds[k.encode()]

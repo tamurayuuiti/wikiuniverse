@@ -33,6 +33,27 @@ def main():
                                         dirs.dump_file(FILES["linktarget"]),
                                         dirs.parsed, dirs.graph)
 
+    # 塊の大きさを変えても(行の途中で切れても)、結果は同じ
+    small = Dirs(os.path.join(BASE, "small_chunks"))
+    small.ensure_core()
+    args = (small.parsed, small.meta, 90)
+    from wu.sqlparse import build_redirect_artifacts
+    build_page_artifacts(dirs.dump_file(FILES["page"]), *args)
+    build_linktarget_artifacts(dirs.dump_file(FILES["linktarget"]), *args)
+    build_redirect_artifacts(dirs.dump_file(FILES["redirect"]), *args)
+    build_redirect_artifacts(dirs.dump_file(FILES["redirect"]), dirs.parsed, dirs.meta)
+    assert counters == build_category_artifacts(
+        dirs.dump_file(FILES["categorylinks"]), dirs.dump_file(FILES["linktarget"]),
+        small.parsed, small.graph, chunk_bytes=90)
+    for d, names in (("parsed", ("article_ids.npy", "lt_hash_ns0.npy", "ns0_all_hashes.npz",
+                                 "rd_map.npz")),
+                     ("graph", ("article_categories.bin",))):
+        for name in names:
+            x, y = (np.fromfile(b / d / name, np.uint8) if name.endswith(".bin")
+                    else np.load(b / d / name) for b in (dirs.base, small.base))
+            for k in getattr(x, "files", [...]):
+                assert np.array_equal(x[k], y[k]), (name, k)
+
     assert counters["rows"] == 8, counters
     assert counters["type_page"] == 6, counters
     assert counters["type_subcat"] == 1, counters

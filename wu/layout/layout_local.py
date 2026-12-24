@@ -2,7 +2,7 @@
 #
 # 責務:
 # - 銀河ごとに独立したジョブとして記事座標を計算する(バッチ分割・並列・resume 可能):
-#   力モデル = igraph FR(3D)の形状 + セクタアンカーバネ(優勢隣接銀河方向、確信度
+#   力モデル = FR(3D、wu/layout/force.py)の形状 + セクタアンカーバネ(優勢隣接銀河方向、確信度
 #   ゲイン)+ rank 成層(外部次数分位で半径目標、内部ハブはコアへ)+ 弾性 prior +
 #   ボール内クランプ。FR 正規化はロバスト(重心引き算 + p98 スケール)。
 # - run 非依存の重計算は tag 毎に 1 度だけ事前計算して mmap 共有する(local_prep)。
@@ -34,7 +34,7 @@ run 依存のアンカー方向だけ near_* と銀河の中心から作る。
 (id 範囲でも LPT ビンでも)はどの数式にも入らない。
 
 各銀河は完全に独立したジョブであり続ける:
-  内部エッジ     -> igraph FR(3D)の形状を銀河球へスケール
+  内部エッジ     -> FR(3D、force.py)の形状を銀河球へスケール
                     (n >= --ml-threshold はマルチレベル初期化;
                      重心引き + ロバスト p98 正規化 = --fr-norm)
   セクタアンカー -> 銀河間リンクを持つ記事は、優勢隣接銀河(top-1、2位が
@@ -85,6 +85,7 @@ import numpy as np
 
 
 from ..community.fullgraph import _build_graph, group_internal  # noqa: E402
+from .force import fruchterman_reingold  # noqa: E402
 from ..dumpio import now_iso as _now, read_json, write_json  # noqa: E402,F401
 from ..paths import ACTIVE_LAYOUT_RUN, Dirs  # noqa: E402
 from ..stats import load_edges_mmap  # noqa: E402
@@ -93,53 +94,44 @@ PREP_SCHEMA = 3  # 3: 隣接銀河は上位 2 つだけ、銀河内エッジは�
 CH = 4_000_000  # edge-scan chunk size
 
 
-def _fr_unit(n: int, edges_local: np.ndarray, dim: int, seed: int,
-             fr_mode: str = "ml", ml_threshold: int = 2000,
-             ml_niter: int = 100, stats: dict | None = None,
-             fr_norm: str = "p98") -> np.ndarray:
-    """単位球へ正規化した FR レイアウト(random.seed により決定的)。
+# 初期座標が乱数の銀河で回す反復数
+FLAT_NITER = 200
 
-    マルチレベル FR: n >= ml_threshold の銀河は平坦なフォースアニーリングの
-    代わりにマルチレベル初期座標を使う: Louvain 縮約 → クラスタ図の重み付き FR
-    → 決定的 jitter での成員展開 → その初期座標(igraph `seed` パラメータ)から
-    ml_niter 回の FR refine。igraph FR のコストは ~n^1.93 かつ niter に線形なので、
-    良初期座標に反復を費やす方が平坦アニールより速く、条件も良い。
-    閾値未満の銀河は単一レベルの flat パスに完全一致のまま
-    (影響範囲を限定; 銀河の中央値は 279 記事 = 0.18 s)。
+
+def _fr_unit(n: int, edges_local: np.ndarray, seed: int,
+             fr_mode: str = "ml", ml_threshold: int = 2000,
+             ml_niter: int = 60, stats: dict | None = None,
+             fr_norm: str = "p98") -> np.ndarray:
+    """単位球へ正規化した FR レイアウト(3D。seed により決定的)。
+
+    n >= ml_threshold の銀河はマルチレベル初期座標から始める: Louvain 縮約 →
+    クラスタ図の重み付き FR → 決定的 jitter での成員展開 → ml_niter 回の FR refine。
+    それ以外(とクラスタが 1 つの銀河)は、乱数の初期座標から FLAT_NITER 回。
     """
     import igraph as ig
-    random.seed(seed)
-    g = _build_graph(n, edges_local)
-    coords = None
+    edges_local = np.asarray(edges_local, np.int64).reshape(-1, 2)
+    rng = np.random.default_rng(seed)
+    init = None
     if fr_mode == "ml" and n >= ml_threshold and len(edges_local):
-        cl = g.community_multilevel()
-        memb = np.asarray(cl.membership, np.int64)
+        random.seed(seed)
+        memb = np.asarray(_build_graph(n, edges_local).community_multilevel().membership,
+                          np.int64)
         k = int(memb.max()) + 1
-        if 8 <= k < n:
-            eu = np.asarray(edges_local, np.int64).reshape(-1, 2)
-            cu, cv = memb[eu[:, 0]], memb[eu[:, 1]]
+        if 2 <= k < n:
+            cu, cv = memb[edges_local].T
             msk = cu != cv
-            keys = cu[msk] * np.int64(k) + cv[msk]
-            uniq, cnt = np.unique(keys, return_counts=True)
-            ce = [(int(u // k), int(u % k)) for u in uniq]
+            uniq, cnt = np.unique(cu[msk] * k + cv[msk], return_counts=True)
+            gc = _build_graph(k, np.stack([uniq // k, uniq % k], axis=1))
             random.seed(seed + 1)
-            gc = ig.Graph(n=k)
-            gc.add_edges(ce)
-            gc.es["weight"] = cnt.astype(float).tolist()
             coarse = np.asarray(gc.layout_fruchterman_reingold(
-                weights="weight", dim=dim).coords)
-            rng = np.random.default_rng(seed + 7)
-            init = coarse[memb] + rng.normal(scale=0.02, size=(n, dim))
-            random.seed(seed)
-            lay = g.layout_fruchterman_reingold(dim=dim, seed=init.tolist(),
-                                                niter=ml_niter)
-            coords = np.asarray(lay.coords, np.float64)
+                weights=cnt.astype(float).tolist(), dim=3).coords)
+            init = coarse[memb] + rng.normal(scale=0.02, size=(n, 3))
             if stats is not None:
                 stats["ml"] = stats.get("ml", 0) + 1
-    if coords is None:
-        lay = g.layout_fruchterman_reingold(dim=dim)
-        coords = np.asarray(lay.coords, np.float64)
-    c = coords
+    if init is None:
+        c = fruchterman_reingold(rng.uniform(-1, 1, (n, 3)), edges_local, FLAT_NITER, rng)
+    else:
+        c = fruchterman_reingold(init, edges_local, ml_niter, rng)
     if fr_norm == "p98":
         # Recentre + robust scale: the plain max-norm lets a single
         # isolated outlier article set the scale (cloud shrank to ~half the
@@ -161,7 +153,7 @@ def _fr_unit(n: int, edges_local: np.ndarray, dim: int, seed: int,
             c = c / m
         else:
             rng = np.random.default_rng(seed)
-            c = rng.normal(size=(n, dim))
+            c = rng.normal(size=(n, 3))
             c /= max(np.linalg.norm(c, axis=1).max(), 1e-9)
     return c
 
@@ -527,10 +519,10 @@ def _build_parser():
                          "(comparison arm)")
     ap.add_argument("--ml-threshold", type=int, default=2000,
                     help="article count where the multilevel FR kicks in "
-                         "(smaller galaxies keep the exact flat path)")
-    ap.add_argument("--ml-niter", type=int, default=100,
+                         "(smaller galaxies start from random coordinates)")
+    ap.add_argument("--ml-niter", type=int, default=60,
                     help="FR refine iterations on top of the multilevel seed "
-                         "(the flat path keeps igraph's default 500)")
+                         "(random starts always run FLAT_NITER)")
     ap.add_argument("--anchor-mode", default="sector", choices=["sector", "sum"],
                     help="sector = dominant-neighbour sector direction with "
                          "confidence-scaled gain (default); sum = summed-unit-"
@@ -671,7 +663,7 @@ def main(a=None):
             pos_g = np.zeros((1, 3))
         else:
             loc = np.asarray(buf[offs[g]:offs[g + 1]], np.int32)
-            fr = _fr_unit(ng, loc, 3, a.seed + g, fr_mode=a.fr_mode,
+            fr = _fr_unit(ng, loc, a.seed + g, fr_mode=a.fr_mode,
                           ml_threshold=a.ml_threshold, ml_niter=a.ml_niter,
                           stats=fr_stats, fr_norm=a.fr_norm)
             pos_g = fr * (R * 0.92)

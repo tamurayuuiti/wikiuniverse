@@ -49,7 +49,7 @@ wikiuniverse/
 │   ├── experiments/        #   [実験] サブセット抽出・端到解析・ハブ抑制・レポート・
 │   │                       #   本文次数比較ツール(canonical チェーン外)
 │   └── cli.py              #   python -m wu <sub>(serve/stages/plan/run + subset-id/subset-bfs/analyze)
-├── tests/                  # スクリプト式テスト 12 本 + fixture.py(共有合成データ)
+├── tests/                  # スクリプト式テスト 13 本 + fixture.py(共有合成データ)
 ├── viewer/                 # React+TS+WebGL2 ビューア
 ├── notebooks/poc_colab.ipynb  # Colab 実行版 PoC(閲覧用)
 └── results/SUMMARY.md      # ★ 評価レポート(最新状態・テーマ別)
@@ -215,7 +215,7 @@ python -m wu run body_edges
 # 4) 座標 run の生成(マクロ+銀河 → 銀河内記事 → 出版)を新 run 名で
 python -m wu run layout_global layout_local publish --run <RUN>
 #   layout_local は並列ランチャ経由(事前計算 local_prep は十数秒・全 run 共用、
-#   LPT 分割の並列ジョブ → 走査なしマージ)。フルランの目安 ~5分(jobs=CPU 数)
+#   LPT 分割の並列ジョブ → 走査なしマージ)。フルランの目安 ~1 分半(jobs=CPU 数)
 
 # 5) 配信とビューア
 cd viewer && npm install && npm run build && cd ..
@@ -242,7 +242,7 @@ python -m wu --base data/next run catalog layout_global layout_local publish sit
 
 - `detect.start` は、前回からある記事を前回の銀河団に置いた状態から検出を始める。顔ぶれが保たれ、
   名前・分野・色が引き継がれる。実測(2026-09-02 版 → 2026-12-01 版): 記事の 99.2% が同じ銀河団に
-  残り、モジュラリティは白紙からの 0.6332 に対して 0.6416、時間は 203 秒に対して 90 秒。
+  残り、モジュラリティは白紙からの 0.6332 に対して 0.6416、検出の時間は 203 秒に対して 51 秒。
 - 前回の生成物のうち使うのは `parsed/article_ids.npy` と `community/full/membership_res1.npy` だけ。
 - 入れ替えるときは `wu serve` を止める(稼働中は索引を開いたままのため)。
 
