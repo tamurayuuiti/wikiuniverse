@@ -12,10 +12,11 @@
 #   d/<版>/pos.<k>.bin   星の位置の上位バイト。明るい順に区切り、先頭だけで宇宙が見える
 #   d/<版>/fine.bin      星の位置の下位バイト(圧縮なし、記事番号順に 3 バイトずつ)。
 #                        近づいた銀河の分だけを読む
-#   d/<版>/{in,out}deg.bin, cross.bin, hop.bin   表(全記事ぶんを一度に読む)
+#   d/<版>/indeg.bin, cross.bin, hop.bin   表(全記事ぶんを一度に読む)
 #   d/<版>/picks.json    行き先の候補
 #   d/<版>/<棚>.idx, <棚>.<k>.bin                棚 = 行を小片にまとめたもの
-#     棚: rel 関連記事   name 記事名   pop 有名な順の検索用の名前
+#     棚: rel 関連記事(点数・つながり・理由も。中身は kin.encode)
+#         name 記事名   pop 有名な順の検索用の名前
 #         gram 2 文字の組 → pop の小片   abc 五十音(バイト)順の検索用の名前
 #         alias 別名の照合表
 #         two 2 歩先の表。よく知られていてリンクの多い記事(両端に選ばれやすく、探すのに
@@ -31,8 +32,7 @@
 # - 読み手は viewer/src/data/site/。形式を変えるときは FORMAT と両方を改める。
 # - 1 ファイルは FILE_MAX 以下、小片はファイルをまたがない(配信先の上限と、
 #   部分取得(Range)が使えない配信先で丸ごと読むときの負担を抑えるため)。
-# - 関連記事は「どの記事か」だけを保存する。点数・理由・つながりは query.related と
-#   同じ式でブラウザが計算し直す。選び方の式を変えるときは両方を直す。
+# - 関連記事は kin.py が query.Atlas.related と同じ式で解く。式を変えるときは両方を直す。
 
 from __future__ import annotations
 
@@ -49,12 +49,14 @@ import numpy as np
 
 from ..paths import Dirs
 from . import naming
-from .query import RELATED, SHARED_CAP, SHARED_MAX, Atlas, _gather
+from .query import Atlas, _gather
 
-FORMAT = 3
+FORMAT = 4
 FILE_MAX = 8_000_000
 PIECE = 2900          # 小片の、圧縮前のおおよその大きさ
 BLOCK = 512           # リンクのブロックの大きさ(先頭の 2 バイトを含む)
+REL_PIECE = 10_000    # 関連記事は散らばって 1 行ずつ要る。小さくすると目次が増える
+KIN_STEP = 20_000     # 関連記事をまとめて解く記事の数
 POP_PIECE = 30_000    # pop は端から順に読むので大きめにする
 SITE_MAX = 1_000_000_000   # GitHub Pages の上限
 TOP = 9               # abc の小片ごとに覚える上位の数(検索の表示 8 件 + 1)
@@ -299,7 +301,6 @@ def _tables(root, out):
     """全記事ぶんを一度に読む小さな表と、星の位置、行き先の候補。"""
     at = Atlas(root)
     (out / "indeg.bin").write_bytes(deflate(varints(zigzag(np.diff(at.indeg, prepend=0)))))
-    (out / "outdeg.bin").write_bytes(deflate(varints(at.outdeg)))
     (out / "cross.bin").write_bytes(
         deflate(np.packbits(at.cross, bitorder="little").tobytes()))
 
@@ -341,118 +342,27 @@ def _tables(root, out):
 
 # ---- 関連記事 ---------------------------------------------------------------
 
-_W = {}
-
-
-def _prepare_related(root, work):
-    """関連記事の点数を 1 回の行列積で出すための行列を、計算の担当が共有する形で書く。
-
-    行 = 共通点(先頭の n 行はリンク先として、次の n 行はリンク元として)と、直接の
-    リンク(残りの n 行 = 単位行列)。列 = 相手。相手の大きさで先に割り、相手に
-    ならない交差点は除いておく。
-    """
+def _related(root, out, jobs, log):
+    """小片 = 各行の長さ、続けて行(中身の形は kin.encode)。"""
+    from .kin import Kin                       # numba の読み込みは、使うときだけ
     at = Atlas(root)
-    norm = np.sqrt(at.outdeg + 2.0 * np.sqrt(at.indeg) + 25.0)
-    ptr, idx = [np.zeros(1, np.int64)], []
-    for p, i in ((at.in_ptr, at.in_idx), (at.out_ptr, at.out_idx),
-                 (np.arange(at.n + 1), np.arange(at.n, dtype=np.int32))):
-        keep = ~at.cross[i]
-        ptr.append(np.concatenate([[0], np.cumsum(keep)])[p[1:]] + ptr[-1][-1])
-        idx.append(np.asarray(i)[keep])
-    idx = np.concatenate(idx)
-    np.save(work / "ptr.npy", np.concatenate(ptr).astype(np.int32))   # 2^31 本まで
-    np.save(work / "idx.npy", idx)
-    np.save(work / "val.npy", 1.0 / norm[idx])
-
-
-def _init_related(root, work):
-    from scipy.sparse import csr_matrix
-    at = Atlas(root)
-    m = csr_matrix((3 * at.n, at.n))
-    m.data, m.indices, m.indptr = (np.load(Path(work) / f"{k}.npy", mmap_mode="r")
-                                   for k in ("val", "idx", "ptr"))
-    _W.update(at=at, near=m, mark=np.zeros(at.n, bool))
-
-
-def related_ids(s: int, e: int) -> list[np.ndarray]:
-    """記事 s..e-1 の関連記事(昇順)。選び方は query.Atlas.related と同じ。"""
-    from scipy.sparse import csr_matrix
-    at, n, mark = _W["at"], _W["at"].n, _W["mark"]
-    rows, parts = np.arange(s, e), []
-    trust = 25.0 / (25.0 + at.outdeg[s:e])
-    for k, (ptr, idx, deg, scale, direct) in enumerate((
-            (at.out_ptr, at.out_idx, at.indeg, np.ones(e - s), 0.6),
-            (at.in_ptr, at.in_idx, at.outdeg, trust, 0.4))):
-        m, own = _gather(ptr, idx, rows)
-        parts.append((m + 2 * n, own, np.full(len(m), direct)))
-        ok = (deg[m] <= SHARED_CAP) & ~at.cross[m]
-        m, own = m[ok], own[ok]
-        for r in np.flatnonzero(np.bincount(own, minlength=e - s) > SHARED_MAX):
-            at_r = np.flatnonzero(own == r)
-            drop = at_r[np.argsort(deg[m[at_r]], kind="stable")[SHARED_MAX:]]
-            keep = np.ones(len(m), bool)
-            keep[drop] = False
-            m, own = m[keep], own[keep]
-        parts.append((m + k * n, own, scale[own] / np.log(2.0 + deg[m])))
-    m, own, w = (np.concatenate(x) for x in zip(*parts))
-    o = np.argsort(own, kind="stable")
-    left = csr_matrix((w[o], m[o], np.searchsorted(own[o], np.arange(e - s + 1))),
-                      shape=(e - s, 3 * n))
-    near, res = left @ _W["near"], []
-    for r in range(e - s):
-        i, a, b = s + r, near.indptr[r], near.indptr[r + 1]
-        j, v = near.indices[a:b], near.data[a:b]
-        both = np.intersect1d(at.outs(i), at.ins(i), assume_unique=True)
-        mark[both] = True
-        v[mark[j]] *= 2
-        mark[both] = False
-        v[j == i] = 0
-        if len(v) > RELATED:
-            t = np.argpartition(-v, RELATED - 1)[:RELATED]
-            j, v = j[t], v[t]
-        res.append(np.sort(j[v > 0]).astype(np.int64))
-    return res
-
-
-def _encode_related(span):
-    """関連記事の行: リンク先・リンク元なら(両者を合わせた表の)何番目か、ほかは番号の差。"""
-    s, e = span
-    at, blob, sizes = _W["at"], [], []
-    for i, js in zip(range(s, e), related_ids(s, e)):
-        u = np.union1d(at.outs(i), at.ins(i))
-        k = np.searchsorted(u, js)
-        hit = u[np.minimum(k, len(u) - 1)] == js if len(u) else np.zeros(len(js), bool)
-        near, far = k[hit], js[~hit]
-        x = np.concatenate([[len(near), len(far)], np.diff(near, prepend=0),
-                            zigzag(np.diff(far, prepend=i))])
-        b = varints(x)
-        blob.append(b)
-        sizes.append(len(b))
-    return b"".join(blob), sizes
-
-
-def _related(root, out, work, jobs, piece, log):
-    at = Atlas(root)
-    _prepare_related(root, work)
-    # 有名な記事ほど重いので、手間がほぼ揃うように区切る。
-    c = cut(np.minimum(at.indeg, 3000) + np.minimum(at.outdeg, 3000) + 20, 40_000)
-    c = np.unique(np.concatenate([c, np.arange(0, at.n, 400), [at.n]]))
-    shelf, t0, due = Shelf(out, "rel"), time.time(), 60
-    with ProcessPoolExecutor(jobs, initializer=_init_related,
-                             initargs=(root, work)) as pool:
-        spans = list(zip(c[:-1].tolist(), c[1:].tolist()))
-        for (_s, e), (blob, sizes) in zip(spans, pool.map(_encode_related, spans, chunksize=8)):
-            w = np.concatenate([[0], np.cumsum(sizes)])
-            k = cut(np.array(sizes), piece)
-            for i, j in zip(k, k[1:]):
-                shelf.add(j - i, blob[w[i]:w[j]])
-            if time.time() - t0 > due:
-                log(f"関連記事 {e / at.n:.0%}")
-                due += 60
+    kin, shelf, t0, due = Kin(at, jobs), Shelf(out, "rel"), time.time(), 60
+    for s in range(0, at.n, KIN_STEP):
+        body, size = kin.rows(s, min(at.n, s + KIN_STEP))
+        w = np.concatenate([[0], np.cumsum(size)])
+        c = cut(size, REL_PIECE)
+        for i, j in zip(c, c[1:]):
+            shelf.add(j - i, varints(size[i:j]) + body[w[i]:w[j]])
+        if time.time() - t0 > due:
+            log(f"関連記事 {s / at.n:.0%}")
+            due += 60
     return shelf.done()
 
 
 # ---- 2 歩先の表 -------------------------------------------------------------
+
+_W = {}
+
 
 def _init_two(root):
     _W.update(at=Atlas(root))
@@ -528,7 +438,6 @@ def main(a) -> None:
     if a.force or not head.exists() or json.loads(head.read_text("utf-8"))["version"] != version:
         head.unlink(missing_ok=True)   # 途中で止まった生成物を、完成品として配らない
         shutil.rmtree(site / "d", ignore_errors=True)
-        work = dirs.ensure(site / "d" / "work")
         dirs.ensure(out)
         shutil.copyfile(root / "universe.json", out / "universe.json")
         jobs = a.jobs or max(1, min(12, (os.cpu_count() or 2) - 2))
@@ -544,13 +453,13 @@ def main(a) -> None:
                        (t.result() if isinstance(t.result(), list) else [t.result()])]
             cuts = cuts.result()
         log("リンク・名前・星")
-        shelves.append(_related(root, out, work, jobs, piece, log))
-        shutil.rmtree(work)
+        shelves.append(_related(root, out, jobs, log))
+        log("関連記事")
         shelves.append(_two(root, out, jobs))
         head.write_text(json.dumps({
             "format": FORMAT, "version": version, "generated_at": meta["generated_at"],
             "pos": cuts, "block": block, "shelves": dict(shelves)}, separators=(",", ":")), "utf-8")
-        log("関連記事・2 歩先の表")
+        log("2 歩先の表")
     info, date = json.loads(head.read_text("utf-8")), _dump_date(dirs)
     if info.get("dump_date") != date:
         head.write_text(json.dumps({**info, "dump_date": date}, separators=(",", ":")), "utf-8")

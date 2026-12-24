@@ -1,7 +1,7 @@
 // src/data/site/graph.ts
 // 記事どうしのリンクと、記事ごとの表(被リンク数・銀河・交差点の印)。
 
-import { Varints, bit, inflate } from './codec.ts'
+import { Varints, bit } from './codec.ts'
 import { Blocks } from './shelf.ts'
 import type { Read } from './shelf.ts'
 
@@ -54,12 +54,9 @@ export class Graph {
   readonly indeg: Int32Array
   readonly galaxy: Uint16Array
   readonly places: Place[]
-  private readonly read: Read
   private readonly cross: Uint8Array
-  private outdegs: Promise<Int32Array> | null = null
 
   constructor(read: Read, files: Record<string, number[]>, block: number, places: Place[], indeg: Int32Array, cross: Uint8Array) {
-    this.read = read
     this.n = indeg.length
     this.indeg = indeg
     this.cross = cross
@@ -73,18 +70,6 @@ export class Graph {
   /** 年・一覧・識別子など、何とでも繋がる記事か。 */
   isCross(id: number): boolean {
     return bit(this.cross, id)
-  }
-
-  /** 全記事のリンク数(関連記事の計算に使うときだけ読む)。 */
-  outdeg(): Promise<Int32Array> {
-    this.outdegs ??= this.read('outdeg.bin').then(inflate).then(b => {
-      const v = new Varints(b)
-      return Int32Array.from({ length: this.n }, () => v.next())
-    }).catch((e: unknown) => {
-      this.outdegs = null
-      throw e
-    })
-    return this.outdegs
   }
 
   /** 被リンクの多い順に並べ、交差点を除いて先頭 k 件。 */
