@@ -492,7 +492,7 @@ python -m wu serve                        # http://127.0.0.1:8000/
 
 ```bash
 cd viewer && npm run build:site && cd ..  # 静的サイト版の画面(viewer/dist-site)
-python -m wu run site                     # data/site/ を生成(日本語版全体で約 10 分、512 MB)
+python -m wu run site                     # data/site/ を生成(日本語版全体で約 5 分、618 MB)
 python -m wu serve --site                 # 公開先と同じ条件で確かめる
 ```
 
