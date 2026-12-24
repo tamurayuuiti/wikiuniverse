@@ -15,15 +15,15 @@ class Gone extends Error {}
 
 const pause = (ms: number): Promise<void> => new Promise(go => setTimeout(go, ms))
 
-/** 混雑や瞬断は間をおいてやり直す。 */
-async function get(url: string, headers?: HeadersInit): Promise<Response> {
+const RENEWED = 'データが新しくなったようです。ページを読み込み直してください'
+
+/** 混雑や瞬断は間をおいてやり直す。missing = ファイルが無いときの案内。 */
+export async function get(url: string, init?: RequestInit, missing = RENEWED): Promise<Response> {
   for (let k = 1; ; k++) {
-    const res = await fetch(url, { headers }).catch(() => null)
+    const res = await fetch(url, init).catch(() => null)
     if (res?.ok) return res
     if (res && res.status !== 429 && res.status < 500) {
-      throw new Gone(res.status === 404
-        ? 'データが新しくなったようです。ページを読み込み直してください'
-        : `データを読めませんでした(${res.status})`)
+      throw new Gone(res.status === 404 ? missing : `データを読めませんでした(${res.status})`)
     }
     if (k === TRIES) throw new Error('通信できませんでした。接続を確かめて、もう一度お試しください')
     await pause(300 * 2 ** k * (0.7 + 0.6 * Math.random()))
@@ -52,7 +52,7 @@ export function reader(base: string): Read {
     }
     if (partial && !whole.has(file)) {
       try {
-        const res = await get(base + file, { Range: `bytes=${from}-${to - 1}` })
+        const res = await get(base + file, { headers: { Range: `bytes=${from}-${to - 1}` } })
         if (res.status === 206 && !/gzip|br|zstd/.test(res.headers.get('Content-Encoding') ?? '')) {
           const b = new Uint8Array(await res.arrayBuffer())
           if (b.length === to - from) return b

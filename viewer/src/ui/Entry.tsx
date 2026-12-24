@@ -13,6 +13,7 @@ import { fieldOf } from '@/data/atlas'
 import { PAIRS } from '@/data/pairs'
 import { useStore } from '@/state/store'
 import { openArticle, openPair, resumeRoute, setEnd, setMode, surprise, swapEnds } from '@/state/voyage'
+import { About } from './About'
 import { Finder } from './Finder'
 
 const tone = (color?: string): CSSProperties => ({ '--c': color ?? 'transparent' }) as CSSProperties
@@ -29,6 +30,7 @@ export function Welcome({ atlas }: { atlas: Atlas }) {
       </p>
       <Entry atlas={atlas} />
       {mode === 'map' ? <Stars atlas={atlas} /> : <Pairs />}
+      <About atlas={atlas} />
     </div>
   )
 }

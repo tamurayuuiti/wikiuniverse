@@ -53,6 +53,18 @@ interface Constellation {
   born: number
 }
 
+function openRenderer(): THREE.WebGLRenderer {
+  const sorry = 'この端末かブラウザでは 3D の表示(WebGL 2)を使えません。別のブラウザか、ハードウェア支援を有効にしてお試しください'
+  let r: THREE.WebGLRenderer
+  try {
+    r = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' })
+  } catch {
+    throw new Error(sorry)
+  }
+  if (!r.capabilities.isWebGL2) throw new Error(sorry)
+  return r
+}
+
 export class Engine {
   private readonly atlas: Atlas
   private readonly root: HTMLElement
@@ -105,7 +117,7 @@ export class Engine {
   constructor(root: HTMLElement, atlas: Atlas) {
     this.root = root
     this.atlas = atlas
-    this.renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' })
+    this.renderer = openRenderer()
     this.renderer.outputColorSpace = THREE.LinearSRGBColorSpace // 現像(glow.ts)で画面の色まで作る
     this.renderer.autoClear = false
     this.renderer.setClearColor(0x000000, 0)

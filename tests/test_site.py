@@ -181,6 +181,11 @@ def main():
     site.main(args)                       # 公開面が同じなら作り直さない
     assert head.stat().st_mtime_ns == made
     H = json.loads(head.read_text("utf-8"))
+    assert "dump_date" not in H           # 元のダンプの記録が無い
+    d.ensure(d.parsed)
+    d.meta.write_text('{"dump_date": "2026-01-02"}', "utf-8")
+    site.main(args)                       # 日付だけを書き足し、データは作り直さない
+    assert json.loads(head.read_text("utf-8")) == {**H, "dump_date": "2026-01-02"}
     for name, files in H["shelves"].items():
         for k, size in enumerate(files):
             assert (d.site / "d" / H["version"] / f"{name}.{k}.bin").stat().st_size == size

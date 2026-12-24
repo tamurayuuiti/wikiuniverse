@@ -20,6 +20,8 @@ import type { Read } from './shelf.ts'
 export interface Head {
   format: number
   version: string
+  /** 元にしたダンプの日付(YYYY-MM-DD。分からなければ無い)。 */
+  dump_date?: string
   /** 星の位置の区切り(明るい順の何番目までか)。 */
   pos: number[]
   /** リンクのブロックの大きさ。 */

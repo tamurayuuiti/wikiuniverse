@@ -6,6 +6,7 @@ import type { Atlas } from '@/data/atlas'
 import { fieldOf } from '@/data/atlas'
 import { useStore } from '@/state/store'
 import { clearFields, goHome, openArticle, surprise, toggleBare, toggleField } from '@/state/voyage'
+import { About } from './About'
 
 const tone = (color: string): CSSProperties => ({ '--c': color }) as CSSProperties
 
@@ -30,6 +31,7 @@ export function Dock({ atlas }: { atlas: Atlas }) {
   const trail = useStore(s => s.trail)
   const scene = useStore(s => s.scene)
   const mode = useStore(s => s.mode)
+  const started = useStore(s => s.started)
   const now = scene.kind === 'article' ? scene.article.id : -1
   return (
     <div className="dock">
@@ -48,6 +50,7 @@ export function Dock({ atlas }: { atlas: Atlas }) {
           ))}
         </nav>
       )}
+      {started && scene.kind === 'universe' && <About atlas={atlas} />}
     </div>
   )
 }

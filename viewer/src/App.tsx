@@ -65,7 +65,12 @@ export default function App() {
       {notice && <div className="notice" role="status">{notice}</div>}
       {!atlas && (
         <div className="boot">
-          {fatal ? <p role="alert">{fatal}</p> : (
+          {fatal ? (
+            <>
+              <p role="alert">{fatal}</p>
+              <button className="again" onClick={() => location.reload()}>もう一度読み込む</button>
+            </>
+          ) : (
             <>
               <p>星を並べています</p>
               <div className="bar"><div style={{ width: `${Math.round(progress * 100)}%` }} /></div>
