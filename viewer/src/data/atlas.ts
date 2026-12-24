@@ -135,8 +135,10 @@ export function galaxyOf(galaxies: { start: number; n: number }[], id: number): 
   return lo
 }
 
+/** 星の世界座標。場所がまだ届いていなければ、属する銀河の中心。 */
 export function starPosition(a: Atlas, id: number, gal = galaxyOf(a.galaxies, id)): Vec3 {
   const g = a.galaxies[gal]
+  if (!isPlaced(a, id)) return [g.x, g.y, g.z]
   const k = g.r / 32767
   return [
     g.x + a.local[id * 3] * k,

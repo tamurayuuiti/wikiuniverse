@@ -44,7 +44,7 @@ export function Dock({ atlas }: { atlas: Atlas }) {
         <nav className="trail" aria-label="足あと">
           {trail.slice(-7).map(t => (
             <button key={t.id} style={tone(fieldOf(atlas, t.galaxy).color)}
-                    aria-current={t.id === now ? 'page' : undefined} onClick={() => void openArticle(t.id)}>
+                    aria-current={t.id === now ? 'page' : undefined} onClick={() => void openArticle(t)}>
               <i /><span>{t.title}</span>
             </button>
           ))}
@@ -64,7 +64,7 @@ export function Tip({ atlas }: { atlas: Atlas }) {
   let title: string
   let note: string
   if (h.kind === 'node') {
-    const r = scene.kind === 'article' ? scene.article.related[h.index] : undefined
+    const r = scene.kind === 'article' ? scene.detail?.related[h.index] : undefined
     if (!r) return null
     title = r.title
     note = r.shared.length ? `共通: ${r.shared.join('、')}` : atlas.galaxies[r.galaxy].label

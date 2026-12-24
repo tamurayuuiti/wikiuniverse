@@ -87,6 +87,10 @@ export class Names {
 
   // ---- 記事名 ----------------------------------------------------------------
 
+  async open(): Promise<void> {
+    await Promise.all([this.name.open(), this.alias.open()])
+  }
+
   /** 星番号 → 題名(保存されたままの形)。 */
   async raw(ids: Iterable<number>): Promise<(id: number) => string> {
     await this.name.open()

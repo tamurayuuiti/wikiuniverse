@@ -4,6 +4,9 @@
 // 注意:
 // - 部分取得に応えない配信先では、ファイル全体を 1 度だけ読んで切り出す(1 ファイル
 //   8 MB 以下。wu/atlas/site.py の FILE_MAX)。
+// - 部分取得はブラウザのキャッシュを通さない。Chrome は同じファイルへの部分取得を、キャッシュの
+//   順番待ちのために 1 件ずつしか送らない(40 件を同時に頼むと、往復 40 回分かかる)。
+//   読んだ小片は shelf.ts が覚えている。
 // - 圧縮した応答に対する部分取得は、位置の数え方が変わるので使わない(ブラウザは
 //   Range を付けると圧縮なしを求めるが、応答を見て確かめる)。
 
@@ -30,14 +33,16 @@ export async function get(url: string, init?: RequestInit, missing = RENEWED): P
   }
 }
 
-export function reader(base: string): Read {
+/** quiet = 急がない読み込み(ほかの通信に先を譲る)。 */
+export function reader(base: string, quiet = false): Read {
   const whole = new Map<string, Promise<Uint8Array<ArrayBuffer>>>()
+  const init: RequestInit = quiet ? { priority: 'low' } : {}
   let partial = true
 
   const all = (file: string): Promise<Uint8Array<ArrayBuffer>> => {
     let p = whole.get(file)
     if (!p) {
-      p = get(base + file).then(r => r.arrayBuffer()).then(b => new Uint8Array(b))
+      p = get(base + file, init).then(r => r.arrayBuffer()).then(b => new Uint8Array(b))
       whole.set(file, p)
       p.catch(() => whole.delete(file))
     }
@@ -52,7 +57,7 @@ export function reader(base: string): Read {
     }
     if (partial && !whole.has(file)) {
       try {
-        const res = await get(base + file, { headers: { Range: `bytes=${from}-${to - 1}` } })
+        const res = await get(base + file, { ...init, cache: 'no-store', headers: { Range: `bytes=${from}-${to - 1}` } })
         if (res.status === 206 && !/gzip|br|zstd/.test(res.headers.get('Content-Encoding') ?? '')) {
           const b = new Uint8Array(await res.arrayBuffer())
           if (b.length === to - from) return b

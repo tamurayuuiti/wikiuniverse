@@ -3,12 +3,12 @@
 //
 // 注意:
 // - 星は明るい順に届く。最初の区切りだけで宇宙を見せ、残りは眺めている間に読む。
-//   場所が要る答え(記事・航路)は、全部の星が届くまで待ってから返す。
+//   答え(記事・航路)は場所を待たずに返し、場所が届いたら描く側が直す(onPlaced)。
 // - 届くのは位置の上位バイトだけで、下位バイトは近くで見る銀河の分を後から読む
 //   (いつ読むかは、画面上のずれを見て space/engine.ts が決める)。
 
-import type { Api, Article } from '../api.ts'
-import { SCHEMA_VERSION, UNPLACED, byBrightness, galaxyOf } from '../atlas.ts'
+import type { Api } from '../api.ts'
+import { SCHEMA_VERSION, UNPLACED, byBrightness } from '../atlas.ts'
 import type { Atlas, Galaxy, Universe } from '../atlas.ts'
 import { inflate } from './codec.ts'
 import { parseIndeg } from './graph.ts'
@@ -23,9 +23,6 @@ const FINE_GAP = 1000
 const RETRY_MS = 10_000
 
 let worker: Worker | null = null
-let placed: Promise<void> = Promise.resolve()
-/** 記事の星の、細かい位置まで分かるのを待つ。 */
-let settle: (id: number) => Promise<void> = () => Promise.resolve()
 let count = 0
 const waiting = new Map<number, { done: (v: unknown) => void; fail: (e: Error) => void; part?: (v: unknown) => void }>()
 
@@ -91,7 +88,9 @@ export function refineStars(local: Int16Array, start: number, b: Uint8Array): vo
 }
 
 /** 近くで見る銀河の、細かい位置を読む係。 */
-function refiner(read: Read, galaxies: Galaxy[], local: Int16Array, tell: (gal: number) => void) {
+function refiner(
+  read: Read, galaxies: Galaxy[], local: Int16Array, placed: Promise<void>, tell: (gal: number) => void,
+) {
   const known = new Map<number, Promise<void>>()
   const fetchRun = (run: number[]): void => {
     const from = galaxies[run[0]].start
@@ -163,17 +162,17 @@ export async function loadSite(onProgress: (p: number) => void): Promise<Atlas> 
 
   let shown = head.pos[1]
   let tell: (shown: number) => void = () => {}
-  placed = (async () => {
+  const later = reader(base, true)
+  const placed = (async () => {
     for (let k = 1; k + 1 < head.pos.length; k++) {
-      placeStars(local, order, head.pos[k], await inflate(await read(`pos.${k}.bin`)))
+      placeStars(local, order, head.pos[k], await inflate(await later(`pos.${k}.bin`)))
       shown = head.pos[k + 1]
       tell(shown)
     }
   })()
-  placed.catch(() => undefined) // 失敗は、場所が要る問い合わせのときに伝える
+  placed.then(warm, () => undefined) // 届かなかった星は、銀河の中心にあるものとして扱う
   let refined: (gal: number) => void = () => {}
-  const refine = refiner(read, u.galaxies, local, gal => refined(gal))
-  settle = id => refine([galaxyOf(u.galaxies, id)]).catch(() => undefined)
+  const refine = refiner(later, u.galaxies, local, placed, gal => refined(gal))
   return {
     ...u, meta: { ...u.meta, dump_date: head.dump_date }, local, mag, order, refine,
     onRefined: f => {
@@ -186,16 +185,30 @@ export async function loadSite(onProgress: (p: number) => void): Promise<Atlas> 
   }
 }
 
-const located = <T>(p: Promise<T>): Promise<T> => Promise.all([p, placed]).then(([v]) => v)
+/** 通信を控える設定か。 */
+export const thrifty = (): boolean => (navigator as { connection?: { saveData?: boolean } }).connection?.saveData === true
+
+/** 星が届き終え、手が空いたら、最初のジャンプで要る目次(計約 0.3 MB)を読んでおく。 */
+function warm(): void {
+  if (thrifty()) return
+  const go = (): void => {
+    if (waiting.size) setTimeout(go, 1000)
+    else ask('warm', []).catch(() => undefined) // 要るときに読み直す
+  }
+  setTimeout(go, 500)
+}
 
 export const siteApi: Api = {
   search: (q, signal, early) => ask('search', [q, 8], signal, early),
-  article: id => located(Promise.all([ask<Article>('article', [id]), settle(id)]).then(([a]) => a)),
+  article: (id, signal) => ask('article', [id], signal),
   lookup: title => ask('lookup', [title]),
   titles: galaxy => ask('titles', [galaxy]),
   brief: id => ask('brief', [id]),
   picks: (n, known = false) => ask('picks', [n, known]),
-  routes: (from, to) => located(ask('routes', [from, to])),
+  routes: (from, to, signal) => ask('routes', [from, to], signal),
   others: (from, to, first, found, signal) => ask('others', [from, to, first], signal, found),
-  near: (from, to, known) => located(ask('near', [from, to, known])),
+  near: (from, to, known) => ask('near', [from, to, known]),
+  prepare: from => {
+    if (!thrifty()) ask('prepare', [from]).catch(() => undefined)
+  },
 }

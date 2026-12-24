@@ -17,11 +17,11 @@
 //   実際の位置は宇宙のあちこちにあることを、登場の動きで伝える。
 
 import * as THREE from 'three'
-import type { Article, Stop } from '@/data/api'
+import type { Article, Brief, Related, Stop } from '@/data/api'
 import type { Atlas, Vec3 } from '@/data/atlas'
 import { COARSE, fieldOf, galaxyOf, isPlaced, starPosition } from '@/data/atlas'
 import { stopsOf, useStore } from '@/state/store'
-import type { Hover, RouteScene, State } from '@/state/store'
+import type { ArticleScene, Hover, RouteScene, State } from '@/state/store'
 import { choose, deselect, openGalaxy, stepBack, visitStop } from '@/state/voyage'
 import { arrange } from './constellation'
 import { Glow } from './glow'
@@ -73,12 +73,17 @@ interface Placed {
 }
 
 interface Constellation {
-  article: Article
+  article: Brief
+  /** 関連記事とそのつながり(中身が届くまでは空)。 */
+  related: Related[]
+  web: [number, number][]
   center: Vec3
   home: Vec3[]
   spot: { x: number; y: number }[]
   colors: string[]
   born: number
+  /** 着いたか、途中で触れられたか(どちらも、中身がそろっていれば星座を集める)。 */
+  landed: boolean
 }
 
 function openRenderer(): THREE.WebGLRenderer {
@@ -115,6 +120,10 @@ export class Engine {
   private linkGain = 0
   private linkCount = 1
   private sky: Constellation | null = null
+  /** 視点が寄っている星と、そのとき分かっていた位置。 */
+  private seat: { star: Brief; at: Vec3 } | null = null
+  /** 場所の届いていない駅があるまま、航路の全体の眺めを決めたか。 */
+  private vague = false
   private unsub: () => void = () => {}
   private raf = 0
   private timer = 0
@@ -174,11 +183,12 @@ export class Engine {
     this.stars = new Stars(atlas)
     atlas.onPlaced?.(shown => {
       this.stars.setShown(shown)
+      this.reseat()
       this.wake()
     })
     atlas.onRefined?.(gal => {
       this.stars.refined(atlas.galaxies[gal].start, atlas.galaxies[gal].n)
-      this.placeLinks()
+      this.reseat()
       this.wake()
     })
     this.glow = new Glow(this.renderer)
@@ -219,6 +229,7 @@ export class Engine {
     const sc = s.scene
     // 着いたときには細かい位置で見えるよう、飛び立つ前に読み始める。
     if (sc.kind === 'galaxy') this.refine([sc.gal])
+    else if (sc.kind === 'article') this.refine([sc.article.galaxy])
     else if (sc.kind === 'route') this.refine(sc.plan.options.flatMap(o => o.stops.map(x => x.galaxy)))
     if (sc.kind === 'route' && p.scene.kind === 'route' && sc.at === p.scene.at && sc.pick === p.scene.pick
       && sc.plan !== p.scene.plan && sc.plan.options[0] === p.scene.plan.options[0]) {
@@ -226,6 +237,20 @@ export class Engine {
       if (sc.at < 0 && sc.plan.options.length > p.scene.plan.options.length) this.fly(this.wholeRoute(sc))
       return
     }
+    if (sc.kind === 'article' && p.scene.kind === 'article' && sc.article.id === p.scene.article.id
+      && (sc.detail !== p.scene.detail || sc.article !== p.scene.article || sc.lost !== p.scene.lost)) {
+      this.fillArticle(sc) // 飛び立った後に中身が届いた
+      return
+    }
+    if (sc.kind === 'route' && p.scene.kind === 'route' && p.scene.plan.yet && sc.plan.from.id === p.scene.plan.from.id
+      && sc.plan.to.id === p.scene.plan.to.id) {
+      // 両端へ向けて飛び立った後に、道が分かった(分からなかったときは、そのまま)。
+      if (!sc.plan.yet) this.rig.redirect(this.wholeRoute(sc), this.calm)
+      this.vague = this.unplaced(sc)
+      return
+    }
+    this.seat = null
+    this.vague = false
     if (sc.kind !== 'article') this.sky = null
     if (sc.kind !== 'route') this.hop = false
     this.clearLinks()
@@ -236,7 +261,7 @@ export class Engine {
     } else if (sc.kind === 'galaxy') {
       const g = this.atlas.galaxies[sc.gal]
       this.fly({ target: [g.x, g.y, g.z], dist: Math.max(g.r * 3.1, 2), pitch: 0.95 })
-    } else if (sc.kind === 'article') this.enterArticle(sc.article)
+    } else if (sc.kind === 'article') this.enterArticle(sc)
     else this.enterRoute(sc, p.scene.kind === 'route' ? p.scene : null)
   }
 
@@ -249,24 +274,72 @@ export class Engine {
     this.rig.flyTo(to, done, this.calm)
   }
 
-  private enterArticle(a: Article): void {
+  private enterArticle(sc: ArticleScene): void {
     const { atlas } = this
+    const a = sc.article
     const g = atlas.galaxies[a.galaxy]
     const center = starPosition(atlas, a.id, a.galaxy)
+    this.seat = { star: a, at: center }
     const dist = Math.min(26, Math.max(3.2, g.r * 0.5))
     this.sky = {
       article: a,
       center,
-      home: a.related.map(r => starPosition(atlas, r.id, r.galaxy)),
-      spot: arrange(a.related.map(r => r.score), a.web),
-      colors: a.related.map(r => fieldOf(atlas, r.galaxy).color),
+      related: [],
+      web: [],
+      home: [],
+      spot: [],
+      colors: [],
       born: Infinity,
+      landed: false,
     }
     const sky = this.sky
-    this.setLinks(a)
-    this.fly({ target: center, dist, pitch: Math.min(0.9, Math.max(0.35, this.rig.view.pitch)) }, () => {
-      sky.born = this.time
-    })
+    if (sc.detail) this.fillArticle(sc)
+    this.fly({ target: center, dist, pitch: Math.min(0.9, Math.max(0.35, this.rig.view.pitch)) }, () => this.gather(sky))
+  }
+
+  /** 開いている記事の中身を、星座と線に反映する。 */
+  private fillArticle({ article, detail }: ArticleScene): void {
+    const { atlas, sky } = this
+    if (!sky) return
+    sky.article = article
+    if (!detail || sky.related === detail.related) return
+    sky.related = detail.related
+    sky.web = detail.web
+    sky.home = detail.related.map(r => starPosition(atlas, r.id, r.galaxy))
+    sky.spot = arrange(detail.related.map(r => r.score), detail.web)
+    sky.colors = detail.related.map(r => fieldOf(atlas, r.galaxy).color)
+    sky.born = sky.landed ? this.time : Infinity
+    this.setLinks(detail)
+  }
+
+  private gather(sky: Constellation): void {
+    sky.landed = true
+    if (sky.born === Infinity) sky.born = this.time
+  }
+
+  /** 星の位置が届いたか細かくなったので、それまでの位置で決めた行き先と線を直す。 */
+  private reseat(): void {
+    const { atlas, seat, sky } = this
+    this.placeLinks()
+    if (sky) sky.home = sky.related.map(r => starPosition(atlas, r.id, r.galaxy))
+    if (seat) {
+      const now = starPosition(atlas, seat.star.id, seat.star.galaxy)
+      const d = now.map((x, i) => x - seat.at[i]) as Vec3
+      if (!d.some(x => x !== 0)) return
+      seat.at = now
+      if (sky) sky.center = now
+      if (this.stopView) this.stopView.target = now
+      this.rig.nudge(d)
+    } else if (this.vague) {
+      const { scene } = useStore.getState()
+      if (scene.kind !== 'route' || this.unplaced(scene)) return
+      this.vague = false
+      this.rig.redirect(this.wholeRoute(scene), this.calm)
+    }
+  }
+
+  private unplaced(sc: RouteScene): boolean {
+    return sc.plan.options.some(o => o.stops.some(x => !isPlaced(this.atlas, x.id)))
   }
 
   private enterRoute(sc: RouteScene, prev: RouteScene | null): void {
@@ -279,10 +352,12 @@ export class Engine {
     if (sc.at < 0) {
       // 道を選び比べている間は、視点を動かさない。
       if (!same || prev.at >= 0) this.fly(this.wholeRoute(sc))
+      this.vague = this.unplaced(sc)
       return
     }
     const here = stops[sc.at]
     const pos = starPosition(this.atlas, here.id, here.galaxy)
+    this.seat = { star: here, at: pos }
     const g = this.atlas.galaxies[here.galaxy]
     const next = stops[Math.min(sc.at + 1, stops.length - 1)]
     const to = starPosition(this.atlas, next.id, next.galaxy)
@@ -486,7 +561,7 @@ export class Engine {
   /** 航路の上を光や破線が流れているか(星は止まっているので、線だけを毎コマ描く)。 */
   private flowing(): boolean {
     const { scene } = useStore.getState()
-    return !this.calm && scene.kind === 'route' && scene.at < stopsOf(scene).length - 1
+    return !this.calm && scene.kind === 'route' && !scene.plan.yet && scene.at < stopsOf(scene).length - 1
   }
 
   /** 値を目標へなめらかに寄せる。差が near を切ったら着いたとみなし、それまでは描き続ける。 */
@@ -730,7 +805,7 @@ export class Engine {
     if (this.time >= sky.born && nodes.some(p => p.t < 1)) this.ink = true
     const hot = s.hover?.kind === 'node' ? s.hover.index : -1
     ctx.lineCap = 'round'
-    for (const [a, b] of sky.article.web) {
+    for (const [a, b] of sky.web) {
       const t = Math.min(nodes[a].t, nodes[b].t)
       const lit = hot === a || hot === b
       if (t <= 0.5) continue
@@ -738,16 +813,16 @@ export class Engine {
     }
     nodes.forEach((p, i) => {
       if (p.t <= 0) return
-      const strong = sky.article.related[i].link === 'both'
+      const strong = sky.related[i].link === 'both'
       line(ctx, c, p, sky.colors[i], p.t * (i === hot ? 0.95 : strong ? 0.5 : 0.28), i === hot ? 2.2 : strong ? 1.5 : 1, 13)
     })
     const pulse = this.calm ? 0 : Math.sin(this.time * 1.6) * 1.2
     spark(ctx, c.x, c.y, 7.5, own, 1)
     ring(ctx, c.x, c.y, 15 + pulse, INK, 0.6)
-    labels.push({ key: 'sky-c', text: sky.article.title, x: c.x, y: c.y + 33, size: 21, color: '#ffffff', alpha: 1, rank: 1e6, weight: 600 })
+    if (sky.article.title) labels.push({ key: 'sky-c', text: sky.article.title, x: c.x, y: c.y + 33, size: 21, color: '#ffffff', alpha: 1, rank: 1e6, weight: 600 })
     nodes.forEach((p, i) => {
       if (p.t <= 0) return
-      const r = sky.article.related[i]
+      const r = sky.related[i]
       spark(ctx, p.x, p.y, (i === hot ? 5.6 : 3.4 + r.score * 1.8), sky.colors[i], p.t)
       if (i === hot) ring(ctx, p.x, p.y, 12, INK, 0.7)
       labels.push({
@@ -761,6 +836,10 @@ export class Engine {
   private drawRoute(sc: RouteScene, s: State, labels: Label[]): void {
     const { ctx } = this
     const { at } = sc
+    if (sc.plan.yet) {
+      this.markStops(stopsOf(sc), this.placeStops(stopsOf(sc)), -1, labels)
+      return
+    }
     // 選ばなかった道は、出発前だけ薄く見せる。指している道は明るくする。
     if (at < 0) {
       sc.plan.options.forEach((o, k) => {
@@ -894,6 +973,7 @@ export class Engine {
       return best >= 0 ? { kind: 'node', index: best, x, y } : null
     }
     if (s.scene.kind === 'route') {
+      if (s.scene.plan.yet) return null
       let best = -1
       let bd = 26
       stopsOf(s.scene).forEach((stop, i) => {
@@ -961,8 +1041,8 @@ export class Engine {
       return
     }
     if (h.kind === 'stop') visitStop(h.index)
-    else if (h.kind === 'node' && this.sky) void choose(this.sky.article.related[h.index].id)
-    else if (h.kind === 'star') void choose(h.id)
+    else if (h.kind === 'node' && this.sky) void choose(this.sky.related[h.index])
+    else if (h.kind === 'star') void choose(h.title ? { id: h.id, title: h.title, galaxy: h.gal } : h.id)
     else if (h.kind === 'galaxy') openGalaxy(h.gal)
   }
 
@@ -978,7 +1058,7 @@ export class Engine {
     const begin = (): void => {
       useStore.setState({ started: true, playing: false })
       // 飛んでいる途中で触れられたら、到着を待たずに星座を集める。
-      if (this.sky?.born === Infinity) this.sky.born = this.time
+      if (this.sky) this.gather(this.sky)
       this.wake()
     }
     el.addEventListener('pointerdown', e => {

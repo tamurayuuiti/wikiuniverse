@@ -155,17 +155,33 @@ export class Library {
     return [...chosen].map(i => ({ id: all[i][0], title: all[i][1], galaxy: all[i][2] }))
   }
 
+  // ---- 先読み ----------------------------------------------------------------
+
+  /** 記事と航路で必ず使う目次。 */
+  async warm(): Promise<void> {
+    await Promise.all([this.g.out.open(), this.g.in.open(), this.rel.open(), this.names.open(), this.two.open()])
+  }
+
+  /** a を出発地とする航路で最初に読むもの(リンクと 2 歩先の表。合わせて約 30 KB)。 */
+  async prepare(a: number): Promise<void> {
+    this.check(a)
+    await Promise.all([this.g.out.of([a]), this.twoSteps(a)])
+  }
+
   // ---- 記事 ------------------------------------------------------------------
 
-  async article(id: number): Promise<Article> {
+  async article(id: number, live: () => void = () => {}): Promise<Article> {
     this.check(id)
     const { g } = this
     const [out, inn, outdeg, rel] = await Promise.all([
       g.out.of([id]).then(f => f(id)), g.in.of([id]).then(f => f(id)), g.outdeg(),
       this.rel.open().then(() => this.rel.rows([id])),
     ])
+    live()
     const ids = this.relatedIds(id, out, inn, rel(id))
-    const [outOf, inOf] = await Promise.all([g.out.of(ids), g.in.of(ids)])
+    // 題名は後で使う。相手が分かった時点で、リンクと一緒に読み始める。
+    const [outOf, inOf] = await Promise.all([g.out.of(ids), g.in.of(ids), this.names.raw([id, ...ids])])
+    live()
 
     // 共通点とその重み: 同じ記事へ言及しているか / 同じ記事から言及されているか。
     const weights = (list: Int32Array, deg: Int32Array, scale: number): Map<number, number> => {

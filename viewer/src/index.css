@@ -70,6 +70,9 @@ kbd { font: 12px/1 ui-monospace, monospace; padding: 4px 7px; border: 1px solid 
 .hits .s { flex: 0 1 auto; font-size: 12px; color: var(--faint); }
 .hits .t, .hits .s { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .none { color: var(--faint); padding: 7px 9px; }
+/* すぐに終わる読み込みでは、案内の文をちらつかせない。 */
+.soon { animation: soon 0.3s 0.4s both; }
+@keyframes soon { from { opacity: 0; } }
 .hint { margin: 8px 4px 0; font-size: 12px; color: var(--dim); text-shadow: 0 0 6px #04060d, 0 0 3px #04060d; }
 .hint.link { text-decoration: underline; text-underline-offset: 3px; }
 .hint.link:hover { color: var(--ink); }

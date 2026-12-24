@@ -3,7 +3,7 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { byBrightness, decodeStars, galaxyOf, starPosition } from '../src/data/atlas.ts'
+import { UNPLACED, byBrightness, decodeStars, galaxyOf, starPosition } from '../src/data/atlas.ts'
 import { arrange } from '../src/space/constellation.ts'
 import { LIMIT, Rig, eyeOf, flightAt, planFlight } from '../src/space/rig.ts'
 
@@ -38,6 +38,8 @@ test('星番号 → 銀河と位置(空の銀河を挟んでも正しい)', () =
   const local = new Int16Array(15)
   local.set([32767, 0, -32767], 6)
   assert.deepEqual(starPosition({ galaxies, local }, 2), [12, 20, 28])
+  local.fill(UNPLACED, 9)
+  assert.deepEqual(starPosition({ galaxies, local }, 3), [10, 20, 30]) // 届く前は銀河の中心
 })
 
 test('明るい順の並べ替え', () => {
@@ -83,6 +85,43 @@ test('カメラの台: 飛行中に触れると、その場で止まり到着処
   for (let i = 0; i < 100; i++) rig.update(0.1)
   assert.equal(arrived, 1)
   assert.deepEqual(rig.view.target, [50, 0, 0])
+})
+
+test('カメラの台: 飛行の途中で行き先が変わっても、位置も速さも途切れず、着く時刻は延びない', () => {
+  const rig = new Rig(view())
+  let arrived = 0
+  rig.flyTo({ target: [400, 0, 0], dist: 20 }, () => arrived++)
+  const plan = planFlight(view(), view({ target: [400, 0, 0], dist: 20 }))
+  const dt = 1 / 120
+  const xs: number[] = []
+  let t = 0
+  while (!arrived && t < 10) {
+    // 途中で、星の位置が直る・別の全体像が分かる・別の所を押される
+    if (Math.abs(t - 0.5) < dt / 2) rig.nudge([0, 8, 0])
+    if (Math.abs(t - 0.9) < dt / 2) rig.redirect({ target: [420, 8, 0], dist: 30 })
+    rig.update(dt)
+    xs.push(rig.view.target[0])
+    t += dt
+  }
+  assert.ok(t < plan.secs + 0.1, `${t} > ${plan.secs}`)
+  rig.update(dt)
+  assert.deepEqual([rig.view.target, rig.view.dist], [[420, 8, 0], 30])
+  const v = xs.slice(1).map((x, i) => x - xs[i])
+  const jolt = Math.max(...v.slice(1).map((x, i) => Math.abs(x - v[i])))
+  assert.ok(jolt < Math.max(...v) * 0.08, `速さが飛んだ: ${jolt} / ${Math.max(...v)}`)
+
+  // 着く間際のずれは、着いてからなめらかに直す。着いた後なら、その場から直す。
+  rig.flyTo({ target: [0, 0, 0] })
+  while (rig.flying) {
+    rig.update(dt)
+    if (rig.progress > 0.999 && rig.flying) break
+  }
+  rig.nudge([1, 0, 0])
+  for (let i = 0; i < 600; i++) rig.update(dt)
+  near(rig.view.target[0], 1, 1e-3)
+  rig.nudge([0, 2, 0])
+  for (let i = 0; i < 600; i++) rig.update(dt)
+  near(rig.view.target[1], 2, 1e-3)
 })
 
 test('カメラの台: 止まったことが分かり、開始前の回転では慣性が残らない', () => {

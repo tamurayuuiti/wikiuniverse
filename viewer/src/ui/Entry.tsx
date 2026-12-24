@@ -12,7 +12,7 @@ import type { Atlas } from '@/data/atlas'
 import { fieldOf } from '@/data/atlas'
 import { PAIRS } from '@/data/pairs'
 import { useStore } from '@/state/store'
-import { openArticle, openPair, resumeRoute, setEnd, setMode, surprise, swapEnds } from '@/state/voyage'
+import { foresee, openArticle, openPair, resumeRoute, setEnd, setMode, surprise, swapEnds } from '@/state/voyage'
 import { About } from './About'
 import { Finder } from './Finder'
 
@@ -62,7 +62,7 @@ export function Entry({ atlas }: { atlas: Atlas }) {
             <circle cx="8.5" cy="8.5" r="5.5" fill="none" stroke="currentColor" strokeWidth="1.6" />
             <path d="M13 13l4.5 4.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
           </svg>
-          <Finder label="記事をさがす" placeholder="記事をさがす" onPick={b => void openArticle(b.id)} />
+          <Finder label="記事をさがす" placeholder="記事をさがす" onPick={b => void openArticle(b)} />
           <kbd>/</kbd>
         </div>
       ) : <Planner atlas={atlas} />}
@@ -120,7 +120,7 @@ function Stars({ atlas }: { atlas: Atlas }) {
   return (
     <div className="chips">
       {picks.map(p => (
-        <button key={p.id} style={tone(fieldOf(atlas, p.galaxy).color)} onClick={() => void openArticle(p.id)}>
+        <button key={p.id} style={tone(fieldOf(atlas, p.galaxy).color)} onClick={() => void openArticle(p)}>
           <i />{p.title}
         </button>
       ))}
@@ -130,6 +130,7 @@ function Stars({ atlas }: { atlas: Atlas }) {
 
 function Pairs() {
   const [show] = useState(() => [...PAIRS].sort(() => Math.random() - 0.5).slice(0, 3))
+  useEffect(() => foresee(show.flat()), [show])
   return (
     <div className="chips">
       {show.map(([x, y]) => (

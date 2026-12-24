@@ -5,21 +5,32 @@
 // - 利用者の操作 → API の問い合わせ → 画面の状態(store)と URL の更新
 //
 // 注意:
-// - 応答は前後しうる。最後の操作だけを反映するため、番号札(ticket)で照合する。
+// - 行き先(星番号)が分かった時点で飛び立ち、中身は届いたら足す。別の場面へ移ったら、
+//   前の行き先の読み込みは打ち切る(voyage)。
+// - 応答は前後しうる。行き先を決める問い合わせは、最後の操作だけを番号札(ticket)で照合する。
 // - URL には星番号ではなくタイトルを使う(星番号は出版のたびに変わりうる)。
 
-import type { Article, Brief, Option, Plan } from '@/data/api'
+import type { Article, Brief, Option, Plan, Stop } from '@/data/api'
 import { api } from '@/data/api'
+import { galaxyOf } from '@/data/atlas'
+import { thrifty } from '@/data/site/client'
 import { stopsOf, useStore } from './store'
-import type { Mode, RouteScene, State } from './store'
+import type { ArticleScene, Mode, RouteScene, State } from './store'
 
 const TRAIL_MAX = 30
+/** 中身を覚えておく記事の数(戻る・進む・足あとで、すぐに見せる)。 */
+const DETAILS = 30
 /** URL が指していて、まだ見つかっていない道。 */
 let wish: string | null = null
 /** 進行中の、別の道さがし。 */
 let quest: AbortController | null = null
 let ticket = 0
+/** いまの行き先の中身を読む係(場面が変わったら打ち切る)。 */
+let voyage = new AbortController()
 let noticeTimer = 0
+/** これまでに出会った記事(題名 → 記事)。URL の題名を、問い合わせずに解決する。 */
+const met = new Map<string, Brief>()
+const details = new Map<number, Promise<Article>>()
 
 const set = (s: Partial<State>): void => useStore.setState(s)
 
@@ -34,6 +45,17 @@ function writeUrl(hash: string): void {
   if (location.hash.slice(1) !== hash) history.pushState(null, '', next)
 }
 
+/** 場面を移る: 前の行き先の読み込みと、答えを待っている問い合わせをやめる。 */
+function depart(): AbortSignal {
+  ticket++
+  voyage.abort()
+  voyage = new AbortController()
+  return voyage.signal
+}
+
+const tell = (e: unknown): void => say(e instanceof Error ? e.message : String(e))
+
+/** 行き先を決めるための問い合わせ(答えが届くまで場面は変えない)。 */
 async function attempt<T>(work: Promise<T>, done: (v: T) => void): Promise<void> {
   const mine = ++ticket
   set({ busy: true })
@@ -41,48 +63,86 @@ async function attempt<T>(work: Promise<T>, done: (v: T) => void): Promise<void>
     const v = await work
     if (mine === ticket) done(v)
   } catch (e) {
-    if (mine === ticket) say(e instanceof Error ? e.message : String(e))
+    if (mine === ticket) tell(e)
   } finally {
     if (mine === ticket) set({ busy: false })
   }
 }
 
-function showArticle(article: Article, record: boolean): void {
-  const { trail } = useStore.getState()
-  const here: Brief = { id: article.id, title: article.title, galaxy: article.galaxy }
-  const rest = trail.filter(t => t.id !== here.id)
-  set({
-    scene: { kind: 'article', article },
-    trail: [...rest, here].slice(-TRAIL_MAX),
-    started: true,
-    hover: null,
-    playing: false,
-  })
-  if (record) writeUrl(`a=${encodeURIComponent(article.title)}`)
+/** 記事の中身。一度読んだものは覚えておく。 */
+function detailOf(id: number, signal?: AbortSignal): Promise<Article> {
+  const old = details.get(id)
+  if (old) return old
+  const work = api.article(id, signal)
+  details.set(id, work)
+  let done = false
+  const drop = (): void => {
+    if (!done && details.get(id) === work) details.delete(id)
+  }
+  work.then(() => (done = true), drop)
+  signal?.addEventListener('abort', drop, { once: true })
+  if (details.size > DETAILS) details.delete(details.keys().next().value as number)
+  return work
 }
 
-export function openArticle(id: number): Promise<void> {
-  return attempt(api.article(id), a => {
-    showArticle(a, true)
-    set({ mode: 'map' })
-  })
+/** 記事へ飛び立ち、中身が届いたら足す。 */
+async function visit(to: Brief, record: boolean): Promise<void> {
+  const signal = depart()
+  const here: Brief = { id: to.id, title: to.title, galaxy: to.galaxy }
+  /** この行き先をまだ見せているなら、書き換える。 */
+  const update = (s: Partial<ArticleScene>): void => {
+    const { scene } = useStore.getState()
+    if (!signal.aborted && scene.kind === 'article') set({ scene: { ...scene, ...s } })
+  }
+  /** 題名が分かったら、足あとと URL に残す。 */
+  const sign = (b: Brief): void => {
+    met.set(b.title, b)
+    const rest = useStore.getState().trail.filter(t => t.id !== b.id)
+    set({ trail: [...rest, b].slice(-TRAIL_MAX) })
+    if (record) writeUrl(`a=${encodeURIComponent(b.title)}`)
+  }
+  set({ mode: 'map', scene: { kind: 'article', article: here, detail: null }, started: true, hover: null, playing: false, busy: true })
+  if (here.title) sign(here)
+  else {
+    api.brief(here.id).then(b => {
+      if (signal.aborted) return
+      sign(b)
+      update({ article: b })
+    }, () => undefined) // 中身の側の失敗として伝わる
+  }
+  try {
+    const detail = await detailOf(here.id, signal)
+    update({ detail })
+  } catch (e) {
+    if (!signal.aborted) tell(e)
+    update({ lost: true })
+  } finally {
+    if (!signal.aborted) set({ busy: false })
+  }
+}
+
+/** 記事を開く(題名を知らなければ、星番号だけでよい)。 */
+export function openArticle(to: Brief | number): Promise<void> {
+  const { atlas } = useStore.getState()
+  if (typeof to !== 'number') return visit(to, true)
+  return visit({ id: to, title: '', galaxy: atlas ? galaxyOf(atlas.galaxies, to) : 0 }, true)
 }
 
 export function openGalaxy(gal: number): void {
-  ticket++
+  depart()
   set({ scene: { kind: 'galaxy', gal }, started: true, hover: null, playing: false, busy: false })
   writeUrl('')
 }
 
 export function goHome(record = true): void {
-  ticket++
+  depart()
   set({ scene: { kind: 'universe' }, hover: null, playing: false, busy: false })
   if (record) writeUrl('')
 }
 
 /** 記事や航路の選択を外す。視点はそのまま残す(次の星を選べるように)。 */
 export function deselect(): void {
-  ticket++
+  depart()
   set({ scene: { kind: 'universe', stay: true }, hover: null, playing: false, busy: false })
   writeUrl('')
 }
@@ -103,7 +163,7 @@ export function setMode(mode: Mode): void {
   if (mode === 'map') {
     if (scene.kind === 'route') deselect()
   } else if (from && to) resumeRoute()
-  else if (scene.kind === 'article' && !from && !to) setEnd('from', scene.article)
+  else if (scene.kind === 'article' && scene.article.title && !from && !to) setEnd('from', scene.article)
 }
 
 /** 航路の片端を決める。両端がそろったら航路を引く。 */
@@ -111,8 +171,12 @@ export function setEnd(end: 'from' | 'to', b: Brief | null): void {
   const brief = b && { id: b.id, title: b.title, galaxy: b.galaxy }
   set(end === 'from' ? { from: brief } : { to: brief })
   const { from, to, scene } = useStore.getState()
-  if (from && to) void openRoute(from, to)
-  else if (scene.kind === 'route') deselect() // 端が欠けた航路は見せておけない
+  if (from && to) {
+    void openRoute(from, to)
+    return
+  }
+  if (from) api.prepare?.(from.id) // 行き先を選んでいる間に読んでおく
+  if (scene.kind === 'route') deselect() // 端が欠けた航路は見せておけない
 }
 
 /** この記事を出発地にして、行き先を尋ねる。 */
@@ -136,14 +200,16 @@ export function swapEnds(): void {
 }
 
 /** 星が選ばれた: 星図なら記事を開き、航路なら空いている端に入れる。 */
-export async function choose(id: number): Promise<void> {
+export async function choose(star: Brief | number): Promise<void> {
   const { mode, from, to } = useStore.getState()
-  if (mode === 'map') return openArticle(id)
-  return attempt(api.brief(id), b => {
+  if (mode === 'map') return openArticle(star)
+  const put = (b: Brief): void => {
     if (from && !to) setEnd('to', b)
     else if (to && !from) setEnd('from', b)
     else departFrom(b)
-  })
+  }
+  if (typeof star === 'number') return attempt(api.brief(star), put)
+  put(star)
 }
 
 /** 後から見つかった道を、見ている航路の一覧に加える。 */
@@ -200,17 +266,39 @@ export function seekNear(): Promise<void> {
   })
 }
 
-function showRoute(found: Plan, pick: number, record: boolean): void {
-  const plan: Plan = { ...found, others: api.others && 'unasked' }
+/**
+ * 両端を見せて飛び立ち、道が分かったら足す。
+ * found = 分かった道のうち、最初に選ぶもの(省略すれば最短)。
+ */
+async function showRoute(ends: { from: Brief; to: Brief }, record: boolean, found?: (options: Option[]) => number): Promise<void> {
+  const signal = depart()
+  const from: Brief = { id: ends.from.id, title: ends.from.title, galaxy: ends.from.galaxy }
+  const to: Brief = { id: ends.to.id, title: ends.to.title, galaxy: ends.to.galaxy }
+  const stop = (b: Brief): Stop => ({ ...b, out: 0, links: [] })
+  const plan: Plan = { from, to, options: [{ key: 'short', stops: [stop(from), stop(to)] }], yet: 'seeking' }
+  met.set(from.title, from).set(to.title, to)
   wish = null
   quest?.abort()
-  showScene({ kind: 'route', plan, pick, at: -1 })
-  if (record) writeUrl(routeHash(plan, pick))
+  showScene({ kind: 'route', plan, pick: 0, at: -1 })
+  set({ busy: true })
+  if (record) writeUrl(routeHash(plan, 0))
+  try {
+    const options = await api.routes(from.id, to.id, signal)
+    if (signal.aborted) return
+    showScene({ kind: 'route', plan: { from, to, options, others: api.others && 'unasked' }, pick: found?.(options) ?? 0, at: -1 })
+  } catch (e) {
+    if (signal.aborted) return
+    tell(e)
+    showScene({ kind: 'route', plan: { ...plan, yet: 'lost' }, pick: 0, at: -1 })
+  } finally {
+    if (!signal.aborted) set({ busy: false })
+  }
 }
 
 function showScene(scene: RouteScene): void {
   const { from, to } = scene.plan
-  set({ mode: 'route', scene, last: scene, from, to, started: true, hover: null, preview: null, playing: false })
+  set({ mode: 'route', scene, from, to, started: true, hover: null, preview: null, playing: false })
+  if (!scene.plan.yet) set({ last: scene }) // 引けていない航路へは戻れない
 }
 
 function routeHash(plan: Plan, pick: number): string {
@@ -225,17 +313,29 @@ export function openRoute(from: Brief, to: Brief): Promise<void> {
     say('出発地と目的地が同じです')
     return Promise.resolve()
   }
-  return attempt(api.routes(from.id, to.id), options => showRoute({ from, to, options }, 0, true))
+  return showRoute({ from, to }, true)
 }
 
 /** タイトルの組から航路を引く(最初の画面の提案)。 */
 export function openPair(from: string, to: string): Promise<void> {
-  return attempt(planOf(from, to), p => showRoute(p, 0, true))
+  return reach([from, to], ([a, b]) => showRoute({ from: a, to: b }, true))
 }
 
-async function planOf(a: string, b: string): Promise<Plan> {
-  const [from, to] = await Promise.all([api.lookup(a), api.lookup(b)])
-  return { from, to, options: await api.routes(from.id, to.id) }
+/** 押されそうな題名を、先に記事に直しておく(静的サイト版だけ)。 */
+export function foresee(titles: string[]): void {
+  if (!api.prepare || thrifty()) return
+  for (const t of titles) if (!met.has(t)) api.lookup(t).then(b => met.set(t, b), () => undefined)
+}
+
+/** 題名を記事に直してから進む。すべて知っている題名なら、その場で進む。 */
+async function reach(titles: string[], go: (b: Brief[]) => Promise<void>): Promise<void> {
+  const known = titles.map(t => met.get(t))
+  if (known.every(b => b !== undefined)) return go(known)
+  let next: Promise<void> | undefined
+  await attempt(Promise.all(titles.map((t, i) => known[i] ?? api.lookup(t))), b => {
+    next = go(b)
+  })
+  return next
 }
 
 /** いまの両端の航路へ戻る(見ていた駅から)。まだ引けていなければ引き直す。 */
@@ -246,7 +346,7 @@ export function resumeRoute(): void {
     void openRoute(from, to)
     return
   }
-  ticket++
+  depart()
   set({ busy: false })
   showScene(last)
   writeUrl(routeHash(last.plan, last.pick))
@@ -255,7 +355,7 @@ export function resumeRoute(): void {
 /** 別の道に乗り換える(出発前の眺めに戻る)。 */
 export function pickOption(pick: number): void {
   const { scene } = useStore.getState()
-  if (scene.kind !== 'route') return
+  if (scene.kind !== 'route' || scene.plan.yet) return
   showScene({ ...scene, pick, at: -1 })
   // 道の選び直しは履歴に積まない(「戻る」で航路の前へ戻れるように)。
   history.replaceState(null, '', `#${routeHash(scene.plan, pick)}`)
@@ -264,14 +364,14 @@ export function pickOption(pick: number): void {
 /** 駅へ行く(-1 は航路の全体)。 */
 export function visitStop(at: number, playing = false): void {
   const { scene } = useStore.getState()
-  if (scene.kind !== 'route' || at < -1 || at >= stopsOf(scene).length) return
+  if (scene.kind !== 'route' || scene.plan.yet || at < -1 || at >= stopsOf(scene).length) return
   const next = { ...scene, at }
   set({ scene: next, last: next, playing, preview: null, hover: null })
 }
 
 export function setPlaying(playing: boolean): void {
   const { scene } = useStore.getState()
-  if (scene.kind !== 'route') return
+  if (scene.kind !== 'route' || scene.plan.yet) return
   // 出発前か終点で再生を押したら、最初から旅を始める。
   if (playing && (scene.at < 0 || scene.at === stopsOf(scene).length - 1)) visitStop(0, true)
   else set({ playing })
@@ -282,6 +382,9 @@ export function setPreview(preview: number | null): void {
 }
 
 // ---- そのほか ---------------------------------------------------------------
+
+/** 先に選んで中身を読み始めてある、次の「どこかへ」の行き先。 */
+let spare: Promise<Brief> | null = null
 
 export function toggleField(i: number): void {
   const next = new Set(useStore.getState().fields)
@@ -300,12 +403,29 @@ export function toggleBare(): void {
 }
 
 /** 行き先をまかせる: 星図では記事へ、航路では 2 つの記事を選んで旅へ。 */
-export function surprise(): Promise<void> {
-  if (useStore.getState().mode === 'map') {
-    return attempt(api.picks(1).then(([one]) => api.article(one.id)), a => showArticle(a, true))
+export async function surprise(): Promise<void> {
+  let next: Promise<void> | undefined
+  if (useStore.getState().mode === 'route') {
+    await attempt(api.picks(2, true), ([from, to]) => {
+      next = showRoute({ from, to }, true)
+    })
+    return next
   }
-  const work = api.picks(2, true).then(async ([from, to]) => ({ from, to, options: await api.routes(from.id, to.id) }))
-  return attempt(work, p => showRoute(p, 0, true))
+  const ready = spare
+  spare = null
+  await attempt(ready ?? api.picks(1).then(([one]) => one), one => {
+    next = visit(one, true)
+  })
+  await next
+  // 続けて押されることが多いので、次の行き先を 1 つだけ用意しておく。
+  if (!api.prepare || thrifty() || spare) return
+  spare = api.picks(1).then(([one]) => {
+    detailOf(one.id).catch(() => undefined)
+    return one
+  })
+  spare.catch(() => {
+    spare = null
+  })
 }
 
 /** URL の内容を画面へ反映する(起動時と、ブラウザの戻る・進む)。 */
@@ -321,16 +441,20 @@ export function followUrl(): Promise<void> {
     if (last?.plan.from.title === from && last.plan.to.title === to) {
       const pick = via ? last.plan.options.findIndex(o => o.key === via) : 0
       if (pick >= 0) {
-        ticket++
+        depart()
         set({ busy: false })
         showScene({ ...last, pick, at: -1 })
         return Promise.resolve()
       }
     }
-    return attempt(planOf(from, to), p => {
-      const at = p.options.findIndex(o => o.key === via)
-      showRoute(p, Math.max(0, at), false)
-      if (at >= 0 || !via) return
+    return reach([from, to], async ([x, y]) => {
+      let at = 0
+      await showRoute({ from: x, to: y }, false, options => {
+        at = via ? options.findIndex(o => o.key === via) : 0
+        return Math.max(0, at)
+      })
+      const { scene } = useStore.getState()
+      if (at >= 0 || scene.kind !== 'route' || scene !== useStore.getState().last) return
       if (via === 'near' && api.near) void seekNear()
       else {
         wish = via
@@ -338,12 +462,7 @@ export function followUrl(): Promise<void> {
       }
     })
   }
-  if (a) {
-    return attempt(api.lookup(a).then(b => api.article(b.id)), x => {
-      showArticle(x, false)
-      set({ mode: 'map' })
-    })
-  }
+  if (a) return reach([a], ([b]) => visit(b, false))
   goHome(false)
   return Promise.resolve()
 }
