@@ -13,7 +13,7 @@
 
 import * as THREE from 'three'
 import type { Atlas } from '@/data/atlas'
-import { byBrightness, fieldOf } from '@/data/atlas'
+import { fieldOf } from '@/data/atlas'
 
 const VERT = /* glsl */ `
 precision highp float;
@@ -105,7 +105,7 @@ export class Stars {
     geo.setAttribute('aLocal', local)
     geo.setAttribute('aGal', new THREE.BufferAttribute(gal, 1, false))
     geo.setAttribute('aMag', new THREE.BufferAttribute(a.mag, 1, true))
-    geo.setIndex(new THREE.BufferAttribute(byBrightness(a.mag), 1))
+    geo.setIndex(new THREE.BufferAttribute(a.order, 1))
     this.geo = geo
 
     const h = Math.max(1, Math.ceil(G / 64))
@@ -187,13 +187,14 @@ export class Stars {
     local.needsUpdate = true
   }
 
-  update(time: number, dt: number, proj: number, dpr: number, gain: number): void {
+  /** 濃さが変わっている途中なら true を返す。 */
+  update(time: number, dt: number, proj: number, dpr: number, gain: number): boolean {
     const u = this.mat.uniforms
     u.uTime.value = time
     u.uProj.value = proj
     u.uDpr.value = dpr
     u.uGain.value = gain
-    if (!this.moving) return
+    if (!this.moving) return false
     const k = 1 - Math.exp(-dt * 5)
     let rest = 0
     for (let i = 0; i < this.weight.length; i++) {
@@ -203,6 +204,7 @@ export class Stars {
     }
     if (rest < 1e-3) this.moving = false
     this.weightTex.needsUpdate = true
+    return this.moving
   }
 
   dispose(): void {

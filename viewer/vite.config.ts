@@ -60,8 +60,57 @@ function thirdParty(): Plugin {
   }
 }
 
+/**
+ * three のうち、このビューアの描画が通らない部分(照明や影のシェーダ、環境光、VR)を除く。
+ * 除いたものを使うと、シェーダの変換の失敗か例外になって分かる。開発中(npm run dev)は除かない。
+ */
+function slimThree(): Plugin {
+  // どの材質でも three が前置きに使う 2 つだけを残す(renderers/webgl/WebGLProgram.js)。
+  const keep = ['tonemapping_pars_fragment', 'colorspace_pars_fragment']
+  const missing = "throw new Error('three のこの機能は組み込んでいません(vite.config.ts)')"
+  const parts: Record<string, string> = {
+    'extras/PMREMGenerator.js': `export class PMREMGenerator { constructor() { ${missing} } }`,
+    'renderers/webgl/WebGLShadowMap.js': `export class WebGLShadowMap {
+      enabled = false; autoUpdate = true; needsUpdate = false; type = 1
+      render(lights) { if (lights.length) ${missing} }
+    }`,
+    'renderers/webxr/WebXRManager.js': `export class WebXRManager {
+      enabled = false; isPresenting = false
+      addEventListener() {} removeEventListener() {} dispose() {} getEnvironmentBlendMode() {}
+      setAnimationLoop() { ${missing} }
+    }`,
+  }
+  const used = new Set<string>()
+  return {
+    name: 'slim-three',
+    apply: 'build',
+    enforce: 'pre',
+    resolveId(id) {
+      return id === 'three' ? this.resolve('three/src/Three.js') : null
+    },
+    load(id) {
+      const file = id.replace(/\\/g, '/').split('/node_modules/three/src/')[1]
+      if (!file) return null
+      const shader = /^renderers\/shaders\/Shader(Chunk|Lib)\/(\w+)\.glsl\.js$/.exec(file)
+      if (shader) {
+        if (keep.includes(shader[2])) return null
+        used.add('shader')
+        const gone = `'#error ${shader[2]}'`
+        return shader[1] === 'Lib' ? `export const vertex = ${gone}, fragment = ${gone}` : `export default ${gone}`
+      }
+      if (!(file in parts)) return null
+      used.add(file)
+      return parts[file]
+    },
+    buildEnd(error) {
+      if (!error && used.size !== Object.keys(parts).length + 1) this.error('three の構成が変わりました。slimThree を見直してください')
+    },
+  }
+}
+
 export default defineConfig({
   plugins: [
+    slimThree(),
     react(),
     tailwindcss(),
     shareCard(),

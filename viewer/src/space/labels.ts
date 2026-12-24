@@ -24,8 +24,9 @@ export class LabelPainter {
   private readonly shown = new Map<string, number>()
   private readonly widths = new Map<string, number>()
 
-  /** boxes には文字を置いてはいけない領域を渡せる。 */
-  paint(ctx: CanvasRenderingContext2D, labels: Label[], dt: number, boxes: number[][] = []): void {
+  /** boxes には文字を置いてはいけない領域を渡せる。濃さが変わっている途中なら true を返す。 */
+  paint(ctx: CanvasRenderingContext2D, labels: Label[], dt: number, boxes: number[][] = []): boolean {
+    let moving = false
     labels.sort((a, b) => b.rank - a.rank)
     const placed = [...boxes]
     const alive = new Set<string>()
@@ -50,7 +51,10 @@ export class LabelPainter {
       const free = !placed.some(b => x0 < b[2] && x1 > b[0] && y0 < b[3] && y1 > b[1])
       if (free) placed.push([x0, y0, x1, y1])
       const prev = this.shown.get(l.key) ?? 0
-      const now = prev + ((free ? 1 : 0) - prev) * (1 - Math.exp(-dt * (free ? 7 : 14)))
+      const goal = free ? 1 : 0
+      let now = prev + (goal - prev) * (1 - Math.exp(-dt * (free ? 7 : 14)))
+      if (Math.abs(goal - now) < 0.005) now = goal
+      else moving = true
       alive.add(l.key)
       this.shown.set(l.key, now)
       const a = now * l.alpha
@@ -66,5 +70,6 @@ export class LabelPainter {
     }
     ctx.globalAlpha = 1
     for (const k of this.shown.keys()) if (!alive.has(k)) this.shown.delete(k)
+    return moving
   }
 }

@@ -21,6 +21,8 @@ export interface View {
 
 export const LIMIT = { min: 0.25, max: 5200, pitch: 1.5 } as const
 
+const NEAR = 2e-5
+
 const clamp = (x: number, a: number, b: number): number => Math.min(b, Math.max(a, x))
 const ease = (t: number): number => t * t * t * (t * (t * 6 - 15) + 10)
 
@@ -44,6 +46,15 @@ export function screenAxes(v: View): { right: Vec3; up: Vec3 } {
 function gap(a: Vec3, b: Vec3): number {
   return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2])
 }
+
+/** 画面では見分けられないほど近い視点か(1 画素の数十分の一)。 */
+function close(a: View, b: View): boolean {
+  return gap(a.target, b.target) < b.dist * NEAR && Math.abs(Math.log(a.dist / b.dist)) < NEAR
+    && Math.abs(a.yaw - b.yaw) < NEAR && Math.abs(a.pitch - b.pitch) < NEAR
+}
+
+const same = (a: View, b: View): boolean =>
+  a.dist === b.dist && a.yaw === b.yaw && a.pitch === b.pitch && a.target.every((x, i) => x === b.target[i])
 
 export interface Flight {
   from: View
@@ -101,6 +112,11 @@ export class Rig {
     return this.flight !== null
   }
 
+  /** 視点が止まっているか。 */
+  get settled(): boolean {
+    return !this.flight && same(this.view, this.goal)
+  }
+
   /** 飛行の横移動の進み具合(飛んでいなければ 1)。 */
   get progress(): number {
     return this.flight ? travel(this.t) : 1
@@ -156,9 +172,11 @@ export class Rig {
     ) as Vec3
   }
 
+  /** 向きをすぐに変える(慣性をつけない)。 */
   drift(rad: number): void {
     if (this.flight) return
     this.goal.yaw += rad
+    this.view = { ...this.view, yaw: this.view.yaw + rad }
   }
 
   update(dt: number): void {
@@ -172,9 +190,13 @@ export class Rig {
       }
       return
     }
-    const k = 1 - Math.exp(-dt * 11)
     const v = this.view
     const g = this.goal
+    if (close(v, g)) {
+      this.view = { ...g }
+      return
+    }
+    const k = 1 - Math.exp(-dt * 11)
     this.view = {
       target: v.target.map((x, i) => x + (g.target[i] - x) * k) as Vec3,
       dist: Math.exp(Math.log(v.dist) + Math.log(g.dist / v.dist) * k),

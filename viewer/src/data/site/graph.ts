@@ -103,8 +103,4 @@ export class Graph {
   }
 }
 
-export function parseIndeg(b: Uint8Array, n: number): Int32Array {
-  const v = new Varints(b)
-  let x = 0
-  return Int32Array.from({ length: n }, () => (x += v.signed()))
-}
+export const parseIndeg = (b: Uint8Array, n: number): Int32Array => new Varints(b).deltas(n)
