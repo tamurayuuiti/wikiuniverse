@@ -1,5 +1,5 @@
 // src/space/engine.ts
-// 宇宙の描画エンジン: 星・リンク・星座・航路・文字を毎フレーム描き、入力を受ける。
+// 宇宙の描画エンジン: 星・リンク・星座・航路・文字を描き、入力を受ける。
 //
 // 責務:
 // - 画面の状態(store.scene)が変わったら、行き先を決めて飛ぶ
@@ -9,6 +9,10 @@
 //
 // 注意:
 // - 状態を直接書くのは hover・started・playing だけ。移動や選択は voyage.ts を呼ぶ。
+// - 描くのは要るときだけ。動いている間は毎コマ、星の瞬きだけなら毎秒 8 回、「動きを減らす」
+//   設定で静止していれば描かない。新しい動きを足すときは、続く間 stale(星)か ink(文字と線)を
+//   立てる(ease を使えば立つ)。外からの変化は wake か touch で知らせる。
+// - three の既製の材質は使えない(シェーダを組み込んでいない。vite.config.ts の slimThree)。
 // - 星座の節は「本物の星の位置」から飛んでくる。並べ替えは見やすさのためで、
 //   実際の位置は宇宙のあちこちにあることを、登場の動きで伝える。
 
@@ -35,8 +39,32 @@ const INK = '#eef2ff'
 const STAY_SECS = 5.5
 /** 星の位置のずれがこの大きさ(画面の px)になる前に、細かい位置を読む。 */
 const BLUR = 0.75
+/** 静止中に描き直す間隔(ms)。瞬きの明るさの変化が、1 回で 2 段階(8bit)ほどに収まる。 */
+const REST = 125
+/** 「動きを減らす」設定で静止している間に、画面の道具の位置を見直す間隔(ms)。星は描かない。 */
+const LOOK = 200
+/** 開始前のゆっくりした回転の速さ(ラジアン毎秒)。 */
+const DRIFT = 0.018
 /** 年や日付の記事は、どこでも上位に来て名札を占めるので出さない(指せば出る)。 */
 const DATE = /^(紀元前)?\d+(年|月|世紀)/
+
+const LINK_VERT = /* glsl */ `
+uniform mat4 viewMatrix;
+uniform mat4 projectionMatrix;
+in vec3 position;
+in vec3 color;
+out vec3 vColor;
+void main() {
+  vColor = color;
+  gl_Position = projectionMatrix * viewMatrix * vec4(position, 1.0);
+}`
+
+const LINK_FRAG = /* glsl */ `
+precision highp float;
+uniform float uAlpha;
+in vec3 vColor;
+out vec4 color;
+void main() { color = vec4(vColor, uAlpha); }`
 
 interface Placed {
   x: number
@@ -77,7 +105,7 @@ export class Engine {
   private readonly glow: Glow
   private readonly rig = new Rig({ ...HOME, dist: 3400, pitch: 1.3, yaw: -2.0 })
   private readonly labels = new LabelPainter()
-  private readonly titles = new Titles()
+  private readonly titles = new Titles(() => this.touch())
   private readonly abort = new AbortController()
   private readonly calm = matchMedia('(prefers-reduced-motion: reduce)').matches
   private readonly fieldColor: string[]
@@ -89,6 +117,18 @@ export class Engine {
   private sky: Constellation | null = null
   private unsub: () => void = () => {}
   private raf = 0
+  private timer = 0
+  /** 次のコマまで間を空けているか。 */
+  private resting = false
+  /** 次のコマで描き直すもの: 星と全部 / 文字と線だけ。 */
+  private stale = true
+  private ink = true
+  /** 瞬きと開始前の回転のために、次に星を描く時刻。 */
+  private starsDue = 0
+  /** 開始前の回転の、まだ視点に加えていない分(ラジアン)。 */
+  private turn = 0
+  /** 直前のコマが、星を描き、間を空けずに今のコマへ続いたか。 */
+  private steady = false
   private w = 1
   private h = 1
   private dpr = 1
@@ -108,11 +148,15 @@ export class Engine {
   private readonly touches = new Map<number, { x: number; y: number }>()
   private moved = 0
   private pinch = 0
+  /** 指しているものを調べ直す必要があるか。 */
+  private aim = false
   private pickDue = 0
   private fineDue = 0
   private clicked = -Infinity
   private slow = 0
   private quality = 0
+  /** 今の画質で、描く速さを確かめたコマの数。 */
+  private seen = 0
 
   constructor(root: HTMLElement, atlas: Atlas) {
     this.root = root
@@ -128,10 +172,14 @@ export class Engine {
     if (!ctx) throw new Error('2D canvas を初期化できません')
     this.ctx = ctx
     this.stars = new Stars(atlas)
-    atlas.onPlaced?.(shown => this.stars.setShown(shown))
+    atlas.onPlaced?.(shown => {
+      this.stars.setShown(shown)
+      this.wake()
+    })
     atlas.onRefined?.(gal => {
       this.stars.refined(atlas.galaxies[gal].start, atlas.galaxies[gal].n)
       this.placeLinks()
+      this.wake()
     })
     this.glow = new Glow(this.renderer)
     this.scene.add(this.stars.points)
@@ -150,6 +198,7 @@ export class Engine {
 
   dispose(): void {
     cancelAnimationFrame(this.raf)
+    window.clearTimeout(this.timer)
     this.unsub()
     this.abort.abort()
     this.clearLinks()
@@ -162,8 +211,10 @@ export class Engine {
   // ---- 状態 → 行き先 -------------------------------------------------------
 
   private onState(s: State, p: State): void {
+    this.touch()
     if (s.fields !== p.fields) this.applyWeights()
     if (s.scene === p.scene) return
+    this.stale = true
     this.applyWeights()
     const sc = s.scene
     // 着いたときには細かい位置で見えるよう、飛び立つ前に読み始める。
@@ -297,14 +348,15 @@ export class Engine {
     geo.setAttribute('color', new THREE.BufferAttribute(col, 3))
     this.links = new THREE.LineSegments(
       geo,
-      new THREE.LineBasicMaterial({
-        vertexColors: true,
+      new THREE.RawShaderMaterial({
+        glslVersion: THREE.GLSL3,
+        vertexShader: LINK_VERT,
+        fragmentShader: LINK_FRAG,
+        uniforms: { uAlpha: { value: 0 } },
         transparent: true,
-        opacity: 0,
         depthTest: false,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
-        toneMapped: false,
       }),
     )
     this.links.frustumCulled = false
@@ -362,64 +414,150 @@ export class Engine {
     this.canvas2.height = Math.round(this.h * d2)
     this.ctx.setTransform(d2, 0, 0, d2, 0, 0)
     this.stars.setFraction([1, 1, 0.6, 0.35][this.quality])
+    this.wake()
   }
 
   /** 重い状態が続いたら 1 段ずつ画質を落とす(戻さない = 行き来でちらつかせない)。 */
   private watchSpeed(ms: number): void {
-    if (this.time < 3 || ms > 400 || document.hidden) return
+    if (this.time < 3) return
+    this.seen++
+    if (ms > 400 || document.hidden) return
     this.slow = ms > 38 ? this.slow + 1 : Math.max(0, this.slow - 2)
     if (this.slow > 50 && this.quality < 3) {
       this.quality++
       this.slow = 0
+      this.seen = 0
       this.resize()
     }
   }
 
-  private readonly frame = (now: number): void => {
-    this.raf = requestAnimationFrame(this.frame)
-    const ms = now - this.last
-    this.last = now
-    this.watchSpeed(ms)
-    // コマ落ちしても旅の長さは変えない(極端な中断だけ切り詰める)。
-    this.tick(Math.min(0.25, ms / 1000), now)
+  /** 画質が合っているか見きわめている途中か(続けて描かないと、描く速さが分からない)。 */
+  private get judging(): boolean {
+    return this.quality < 3 && this.seen < (this.slow > 0 ? 300 : 60)
   }
 
-  /** 1 コマ分だけ時間を進めて描く。 */
-  tick(dt: number, now = performance.now()): void {
-    this.time += dt
-    this.play(useStore.getState(), dt) // 駅を移ることがあるので、描く状態はこの後に読む
+  /** 星も含めて描き直す。 */
+  private wake(): void {
+    this.stale = true
+    this.touch()
+  }
+
+  /** 文字と線を描き直す。 */
+  private touch(): void {
+    this.ink = true
+    this.hurry()
+  }
+
+  /** 間を空けずに次のコマへ進む。 */
+  private hurry(): void {
+    if (!this.timer) return
+    window.clearTimeout(this.timer)
+    this.timer = 0
+    this.raf = requestAnimationFrame(this.frame)
+  }
+
+  private readonly frame = (now: number): void => {
+    const ms = Math.max(0, now - this.last)
+    this.last = now
+    if (this.steady) this.watchSpeed(ms)
+    // コマ落ちしても旅の長さは変えない(極端な中断だけ切り詰める)。
+    const dt = Math.min(0.25, ms / 1000)
+    // 間を空けた後に始まる動きは、空けた時間の分だけ飛ばずに最初から見せる。
+    this.tick(dt, now, this.resting ? Math.min(dt, 1 / 60) : dt)
+    this.resting = !this.stale && !this.ink && !this.flowing() && !(this.aim && this.pointer)
+    this.steady &&= !this.resting
+    if (this.resting) {
+      this.timer = window.setTimeout(() => {
+        this.timer = 0
+        this.raf = requestAnimationFrame(this.frame)
+      }, this.pause())
+    } else this.raf = requestAnimationFrame(this.frame)
+  }
+
+  /** 静止中に、次のコマまで空ける時間(ms)。 */
+  private pause(): number {
+    if (this.calm) return LOOK
+    if (useStore.getState().started) return REST
+    // 回転は、宇宙の端でも 1 回に動くのが半画素ほどになる間隔で描く。
+    const edge = 0.45 * Math.min(this.h, this.w / 1.3) * this.dpr
+    return Math.min(REST, 500 / (DRIFT * edge))
+  }
+
+  /** 航路の上を光や破線が流れているか(星は止まっているので、線だけを毎コマ描く)。 */
+  private flowing(): boolean {
+    const { scene } = useStore.getState()
+    return !this.calm && scene.kind === 'route' && scene.at < stopsOf(scene).length - 1
+  }
+
+  /** 値を目標へなめらかに寄せる。差が near を切ったら着いたとみなし、それまでは描き続ける。 */
+  private ease(from: number, to: number, rate: number, dt: number, near: number): number {
+    const x = to + (from - to) * Math.exp(-dt * rate)
+    if (Math.abs(x - to) < near) return to
+    this.stale = true
+    return x
+  }
+
+  /** 1 コマ分だけ時間を進め、要るものを描く。rest = 時計の進み、dt = 動きの進み。 */
+  private tick(rest: number, now: number, dt: number): void {
+    const stale = this.stale
+    const ink = this.ink
+    this.stale = this.judging
+    this.ink = false
+    this.time += rest
+    this.play(useStore.getState(), rest) // 駅を移ることがあるので、描く状態はこの後に読む
     const s = useStore.getState()
-    if (!s.started && !this.calm) this.rig.drift(dt * 0.018)
+    // 開始前の回転は、星を描く番のときに、前の番からの分をまとめて進める。
+    const due = now >= this.starsDue
+    if (!s.started && !this.calm) this.turn += rest * DRIFT
+    const turning = this.turn > 0 && (due || stale)
+    if (turning) {
+      this.rig.drift(this.turn)
+      this.turn = 0
+    }
     this.rig.update(dt)
-    this.shift += (this.shiftGoal - this.shift) * (1 - Math.exp(-dt * 4))
+    if (!this.rig.settled) this.stale = true
+    this.shift = this.ease(this.shift, this.shiftGoal, 4, dt, 0.05)
     // 導入の間は、題と検索欄に隠れないよう宇宙を上へ寄せる。
     // 狭い画面では案内が下に出るので、そのときも上へ寄せる。
     const up = !s.started ? 0.17 : this.w < 900 && s.scene.kind !== 'universe' ? 0.18 : 0
-    this.rise += (up - this.rise) * (1 - Math.exp(-dt * 3))
+    this.rise = this.ease(this.rise, up, 3, dt, 1e-4)
     this.placeCamera()
 
     // 引くほど星が密に重なるので絞り、銀河ひとつを眺める距離では開く。
     const d = this.rig.view.dist
     const want = 14 - 10.4 * ramp(Math.log(d), 4.6, 6.6)
-    this.gain += (want - this.gain) * (1 - Math.exp(-dt * 3))
+    this.gain = this.ease(this.gain, want, 3, dt, 0.01)
     const proj = (this.h * this.dpr) / (2 * Math.tan((FOV * Math.PI) / 360))
-    this.stars.update(this.time, dt, proj, this.dpr, 1)
+    if (this.stars.update(this.calm ? 0 : this.time, dt, proj, this.dpr, 1)) this.stale = true
     if (this.links) {
-      this.linkGain += (1 - this.linkGain) * (1 - Math.exp(-dt * 1.2))
-      ;(this.links.material as THREE.LineBasicMaterial).opacity =
+      this.linkGain = this.ease(this.linkGain, 1, 1.2, dt, 0.02)
+      ;(this.links.material as THREE.RawShaderMaterial).uniforms.uAlpha.value =
         (this.linkGain * Math.min(0.2, 1.3 / Math.sqrt(this.linkCount))) / this.gain
     }
-    this.renderer.setRenderTarget(this.glow.target)
-    this.renderer.clear()
-    this.renderer.render(this.scene, this.camera)
-    this.glow.present(this.gain)
-    this.drawOverlay(s, dt)
+    if (this.time > this.boxDue) {
+      this.boxDue = this.time + 0.4
+      const boxes = this.occupied()
+      if (boxes.join() !== this.boxes.join()) this.ink = true
+      this.boxes = boxes
+    }
+    const moved = stale || this.stale || turning
+    this.steady = moved || due
+    if (this.steady) {
+      this.starsDue = this.calm ? Infinity : now + this.pause() - 8 // 画面の更新の刻みに遅れない分だけ早める
+      this.renderer.setRenderTarget(this.glow.target)
+      this.renderer.clear()
+      this.renderer.render(this.scene, this.camera)
+      this.glow.present(this.gain)
+    }
+    if (this.steady || ink || this.ink || this.flowing()) this.drawOverlay(s, dt)
     // 飛行中に通り過ぎるだけの銀河は読まない(横移動を終え、寄り始めたら読む)。
     if (this.atlas.refine && now > this.fineDue && this.rig.progress >= 1) {
-      this.fineDue = now + 200
+      this.fineDue = now + (moved ? 200 : 2000) // 静止中も、読めなかった分を頼み直すために見直す
       this.refineNear()
     }
-    if (this.pointer && !this.rig.flying && now > this.pickDue) {
+    if (moved || ink) this.aim = true
+    if (this.aim && this.pointer && !this.rig.flying && now > this.pickDue) {
+      this.aim = false
       this.pickDue = now + 40
       this.setHover(this.pick(this.pointer.x, this.pointer.y, s))
     }
@@ -476,11 +614,7 @@ export class Engine {
     ctx.clearRect(0, 0, this.w, this.h)
     if (s.bare && s.scene.kind === 'universe') return
     const labels: Label[] = []
-    if (this.time > this.boxDue) {
-      this.boxDue = this.time + 0.4
-      this.boxes = this.occupied()
-    }
-    this.mapFade += ((s.scene.kind === 'article' ? 0 : 1) - this.mapFade) * (1 - Math.exp(-dt * 3))
+    this.mapFade = this.ease(this.mapFade, s.scene.kind === 'article' ? 0 : 1, 3, dt, 0.005)
     if (s.scene.kind === 'route') this.drawRoute(s.scene, s, labels)
     else if (this.sky) this.drawSky(this.sky, s, labels)
     if (!s.bare) {
@@ -488,7 +622,7 @@ export class Engine {
       if (this.mapFade > 0.02) this.mapLabels(s, labels)
     }
     this.drawHover(s)
-    this.labels.paint(ctx, labels, dt, this.boxes)
+    if (this.labels.paint(ctx, labels, dt, this.boxes)) this.ink = true
   }
 
   /** 画面の道具が占める領域(地図の文字を下に潜らせない)。 */
@@ -593,6 +727,7 @@ export class Engine {
     if (c.depth <= 0) return
     const own = fieldOf(this.atlas, sky.article.galaxy).color
     const nodes = sky.spot.map((_, i) => this.nodeAt(sky, i))
+    if (this.time >= sky.born && nodes.some(p => p.t < 1)) this.ink = true
     const hot = s.hover?.kind === 'node' ? s.hover.index : -1
     ctx.lineCap = 'round'
     for (const [a, b] of sky.article.web) {
@@ -740,6 +875,7 @@ export class Engine {
   private setHover(h: Hover | null): void {
     const cur = useStore.getState().hover
     if (!h && !cur) return
+    if (h && cur && sameHover(h, cur)) return
     useStore.setState({ hover: h })
     this.root.style.cursor = h ? 'pointer' : 'grab'
   }
@@ -843,6 +979,7 @@ export class Engine {
       useStore.setState({ started: true, playing: false })
       // 飛んでいる途中で触れられたら、到着を待たずに星座を集める。
       if (this.sky?.born === Infinity) this.sky.born = this.time
+      this.wake()
     }
     el.addEventListener('pointerdown', e => {
       el.setPointerCapture(e.pointerId)
@@ -855,6 +992,8 @@ export class Engine {
       const prev = this.touches.get(e.pointerId)
       if (!prev) {
         this.pointer = e.pointerType === 'touch' ? null : p
+        this.aim = true
+        this.hurry()
         return
       }
       this.touches.set(e.pointerId, p)
@@ -911,9 +1050,16 @@ export class Engine {
       else if (e.key === '+' || e.key === ';') this.rig.zoom(0.8)
       else if (e.key === '-') this.rig.zoom(1.25)
       else if (move[e.key] && document.activeElement === document.body) this.rig.rotate(...move[e.key])
+      this.wake()
     }, opt)
+    // 裏に回っている間に、ブラウザが描いた内容を捨てることがある。
+    document.addEventListener('visibilitychange', () => this.wake(), opt)
+    this.renderer.domElement.addEventListener('webglcontextrestored', () => this.wake(), opt)
   }
 }
+
+const sameHover = (a: Hover, b: Hover): boolean =>
+  Object.entries({ ...a, ...b }).every(([k, v]) => (a as unknown as Record<string, unknown>)[k] === v)
 
 // ---- 描画の小道具 -----------------------------------------------------------
 

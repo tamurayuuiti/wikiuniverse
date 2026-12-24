@@ -59,6 +59,8 @@ export interface Atlas extends Universe {
   /** 銀河中心からの相対位置(半径で割り 32767 倍)。 */
   local: Int16Array
   mag: Uint8Array
+  /** 明るい順の星番号。 */
+  order: Uint32Array
   /** 星が明るい順に少しずつ届くとき、届いた数を知らせる先を決める。 */
   onPlaced?: (tell: (shown: number) => void) => void
   /** 銀河の中の細かい位置を読む(静的サイト版は、近くで見る銀河の分だけを後から読む)。 */
@@ -117,7 +119,8 @@ export async function loadAtlas(onProgress: (p: number) => void): Promise<Atlas>
   }
   const v = encodeURIComponent(u.meta.generated_at)
   const buf = await fetchWithProgress(`/atlas/stars.bin?v=${v}`, onProgress)
-  return { ...u, ...decodeStars(buf, u.meta.n_articles) }
+  const stars = decodeStars(buf, u.meta.n_articles)
+  return { ...u, ...stars, order: byBrightness(stars.mag) }
 }
 
 /** 星の属する銀河番号(二分探索)。 */
@@ -150,7 +153,7 @@ export function fieldOf(a: Universe, gal: number): Field {
 /** 明るい順の星番号(8bit の値なので計数ソート)。 */
 export function byBrightness(mag: Uint8Array): Uint32Array {
   const at = new Uint32Array(257)
-  for (const m of mag) at[256 - m]++
+  for (let i = 0; i < mag.length; i++) at[256 - mag[i]]++
   for (let i = 1; i < 257; i++) at[i] += at[i - 1]
   const out = new Uint32Array(mag.length)
   for (let i = 0; i < mag.length; i++) out[at[255 - mag[i]]++] = i

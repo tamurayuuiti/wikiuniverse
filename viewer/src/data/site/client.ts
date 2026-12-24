@@ -29,7 +29,11 @@ let settle: (id: number) => Promise<void> = () => Promise.resolve()
 let count = 0
 const waiting = new Map<number, { done: (v: unknown) => void; fail: (e: Error) => void; part?: (v: unknown) => void }>()
 
-const post = (m: Ask): void => worker?.postMessage(m)
+/** 計算スレッドの準備(最初の表示を待たせないよう、画面が出てからも続く)。 */
+let ready: Promise<void> = Promise.resolve()
+
+/** 計算スレッドへ送る。準備が済むまでは順に待たせる。 */
+const post = (m: Ask): Promise<void> => ready.then(() => worker?.postMessage(m))
 
 function ask<T>(method: Method, args: unknown[], signal?: AbortSignal, part?: (v: T) => void): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -37,10 +41,13 @@ function ask<T>(method: Method, args: unknown[], signal?: AbortSignal, part?: (v
     waiting.set(id, { done: v => resolve(v as T), fail: reject, part: part as (v: unknown) => void })
     signal?.addEventListener('abort', () => {
       if (!waiting.delete(id)) return
-      post({ cancel: id })
+      post({ cancel: id }).catch(() => undefined)
       reject(new DOMException('取り消されました', 'AbortError'))
     }, { once: true })
-    post({ id, method, args })
+    post({ id, method, args }).catch((e: Error) => {
+      waiting.delete(id)
+      reject(e)
+    })
   })
 }
 
@@ -58,9 +65,15 @@ function answer(e: MessageEvent<Answer>): void {
 }
 
 /** 明るさ(wu/atlas/build.py の mag と同じ式)。 */
-function magnitudes(indeg: Int32Array): Uint8Array {
-  const top = Math.log2(2 + indeg.reduce((a, b) => Math.max(a, b), 0))
-  return Uint8Array.from(indeg, d => Math.round((255 * Math.log2(1 + d)) / top))
+export function magnitudes(indeg: Int32Array): Uint8Array {
+  let max = 0
+  for (let i = 0; i < indeg.length; i++) if (indeg[i] > max) max = indeg[i]
+  const top = Math.log2(2 + max)
+  const of = (d: number): number => Math.round((255 * Math.log2(1 + d)) / top)
+  const small = Uint8Array.from({ length: 1024 }, (_, d) => of(d)) // ほとんどの記事はここで引ける
+  const out = new Uint8Array(indeg.length)
+  for (let i = 0; i < out.length; i++) out[i] = indeg[i] < 1024 ? small[indeg[i]] : of(indeg[i])
+  return out
 }
 
 /** 明るい順の from 番目からの星の、およその位置を書き込む(上位バイト x,y,z。下位は中央の値とみなす)。 */
@@ -120,13 +133,14 @@ export async function loadSite(onProgress: (p: number) => void): Promise<Atlas> 
   const read = reader(base)
   let steps = 0
   const step = <T>(p: Promise<T>): Promise<T> => p.then(v => {
-    onProgress(++steps / 4)
+    onProgress(++steps / 3)
     return v
   })
-  const [u, degrees, cross, first] = await Promise.all([
+  const cross = read('cross.bin').then(inflate)
+  cross.catch(() => undefined) // 失敗は、計算が要る問い合わせのときに伝える
+  const [u, degrees, first] = await Promise.all([
     step(read('universe.json').then(b => JSON.parse(new TextDecoder().decode(b)) as Universe)),
     step(read('indeg.bin').then(inflate)),
-    step(read('cross.bin').then(inflate)),
     step(read('pos.0.bin').then(inflate)),
   ])
   if (u.meta.schema_version !== SCHEMA_VERSION) {
@@ -143,7 +157,9 @@ export async function loadSite(onProgress: (p: number) => void): Promise<Atlas> 
   worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' })
   worker.onmessage = answer
   const places = u.galaxies.map(g => ({ start: g.start, n: g.n, macro: g.macro }))
-  post({ setup: { base, head, places, indeg, cross } })
+  const to = worker
+  ready = cross.then(cross => to.postMessage({ setup: { base, head, places, indeg, cross } } satisfies Ask))
+  ready.catch(() => undefined)
 
   let shown = head.pos[1]
   let tell: (shown: number) => void = () => {}
@@ -159,7 +175,7 @@ export async function loadSite(onProgress: (p: number) => void): Promise<Atlas> 
   const refine = refiner(read, u.galaxies, local, gal => refined(gal))
   settle = id => refine([galaxyOf(u.galaxies, id)]).catch(() => undefined)
   return {
-    ...u, meta: { ...u.meta, dump_date: head.dump_date }, local, mag, refine,
+    ...u, meta: { ...u.meta, dump_date: head.dump_date }, local, mag, order, refine,
     onRefined: f => {
       refined = f
     },

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
 import { COARSE, UNPLACED, byBrightness } from '../src/data/atlas.ts'
 import { Varints, compareBytes, encode, hash64 } from '../src/data/site/codec.ts'
-import { placeStars, refineStars } from '../src/data/site/client.ts'
+import { magnitudes, placeStars, refineStars } from '../src/data/site/client.ts'
 import { normalize } from '../src/data/site/names.ts'
 import { reader } from '../src/data/site/net.ts'
 
@@ -28,6 +28,10 @@ test('可変長整数: 大きな値と符号つきの値を読み、途切れを
   const v = new Varints(Uint8Array.from([5, 0x80, 0x01, 0xff, 0xff, 0xff, 0xff, 0x0f, 3, 4]))
   assert.deepEqual([v.next(), v.next(), v.next(), v.signed(), v.signed()], [5, 128, 0xffffffff, -2, 2])
   assert.throws(() => new Varints(Uint8Array.from([0x80])).next())
+  const d = new Varints(Uint8Array.from([5, 0x80, 0x02, 3, 4, 9]))
+  assert.deepEqual([...d.deltas(4)], [-3, 125, 123, 125])
+  assert.equal(d.next(), 9)
+  assert.throws(() => new Varints(Uint8Array.from([2, 2])).deltas(3))
 })
 
 test('題名のハッシュと正規化が、書き出し側と同じ値になる', () => {
@@ -36,6 +40,12 @@ test('題名のハッシュと正規化が、書き出し側と同じ値にな�
   for (const [t, h] of Object.entries(want)) assert.equal(hash64(encode(t)).toString(16).padStart(16, '0'), h)
   assert.equal(normalize('ﾃﾞｰﾀ_ベース A'), 'でーたべーすa')
   assert.ok(compareBytes(encode('\uff5e'), encode('𠮷')) < 0) // JS の文字列比較では逆になる組
+})
+
+test('星の明るさ: 出版側の式と同じ値になる', () => {
+  const indeg = Int32Array.from([0, 1, 7, 1023, 1024, 5000, 191_234])
+  const top = Math.log2(2 + 191_234)
+  assert.deepEqual([...magnitudes(indeg)], [...indeg].map(d => Math.round((255 * Math.log2(1 + d)) / top)))
 })
 
 test('星の位置: 明るい順に届いた分だけが置かれ、残りは未着のまま', () => {

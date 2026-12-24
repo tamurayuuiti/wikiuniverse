@@ -35,6 +35,26 @@ export class Varints {
     return x % 2 ? -(x + 1) / 2 : x / 2
   }
 
+  /** 前との差(符号つき)で並ぶ n 個の値。全記事ぶんを起動時に読むので、1 個ずつ next を呼ばない。 */
+  deltas(n: number): Int32Array {
+    const { b } = this
+    const out = new Int32Array(n)
+    let { at } = this
+    let x = 0
+    for (let i = 0; i < n; i++) {
+      let z = b[at]
+      if (z < 128) at++
+      else {
+        this.at = at
+        z = this.next()
+        at = this.at
+      }
+      out[i] = x += z % 2 ? -(z + 1) / 2 : z / 2
+    }
+    this.at = at
+    return out
+  }
+
   /** n 個の値を読み飛ばす。 */
   skip(n: number): void {
     while (n > 0) if (this.b[this.at++] < 128) n--

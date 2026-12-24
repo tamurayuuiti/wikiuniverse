@@ -85,6 +85,27 @@ test('カメラの台: 飛行中に触れると、その場で止まり到着処
   assert.deepEqual(rig.view.target, [50, 0, 0])
 })
 
+test('カメラの台: 止まったことが分かり、開始前の回転では慣性が残らない', () => {
+  const rig = new Rig(view())
+  assert.equal(rig.settled, true)
+  rig.rotate(40, 20)
+  rig.zoom(0.8, 0.1, 0.1)
+  assert.equal(rig.settled, false)
+  let n = 0
+  while (!rig.settled && n < 600) {
+    rig.update(1 / 60)
+    n++
+  }
+  assert.ok(n < 120, `2 秒以内に止まる(${n} コマ)`)
+  near(rig.view.yaw, -0.2)
+  near(rig.view.dist, 80)
+  rig.drift(0.1)
+  assert.equal(rig.settled, true)
+  near(rig.view.yaw, -0.1)
+  rig.flyTo({ dist: 10 })
+  assert.equal(rig.settled, false)
+})
+
 test('星座: 枠に収まり、重ならず、毎回同じ形になる', () => {
   const scores = Array.from({ length: 14 }, (_, i) => 1 - i * 0.05)
   const web = [[0, 1], [1, 2], [5, 9], [3, 13]]
