@@ -38,10 +38,9 @@ REGISTRY: dict[str, Artifact] = {}
 
 # 生成コマンドのヒント(producer_of がステージ宣言から生成元を特定できない
 # 入力のみ)。fail-fast メッセージで「どのコマンドで作るか」を案内する。
-# download の outputs は既定4種のみ宣言するため追加ダウンロードの2種と、
+# download の outputs に宣言しない 1 本ものの XML と、
 # マクロ tag で生成する membership の別名(membership_macro)がここに残る。
 MAKE_HINTS: dict[str, str] = {
-    "dump.categorylinks": "python -m wu run download --set download.files=categorylinks",
     "dump.pages_articles": "python -m wu run download --set download.files=pages-articles",
     "community.membership_macro":
         "python -m wu run detect(マクロ run: membership_res1 を生成)",

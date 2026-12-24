@@ -19,7 +19,7 @@ Subcommands (each stage persists to disk; the pipeline is resumable):
 
   dedup     graph/edges_ns0.bin (directed, page_id)
               -> graph/edges_undirected_unique.bin (undirected unique, compact idx)
-  detect    build igraph in memory-bounded batches -> native C Leiden
+  detect    build igraph -> native C Leiden
               -> community/full/membership_res<R>.npy
   subdivide ★ two-stage refinement: for each macro community, extract its
             induced subgraph and run Leiden recursively until every piece is
@@ -109,15 +109,17 @@ def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
     return float(vals[np.searchsorted(cw, cw[-1] / 2)])
 
 
-def _build_graph(n: int, edges: np.ndarray, batch: int = 300_000, quiet: bool = True):
+def _build_graph(n: int, edges: np.ndarray):
+    """無向グラフを組み立てる。
+
+    numpy の配列をそのまま 1 度に渡す。小分けの add_edges は、呼ぶたびに全辺の索引を
+    作り直すうえ、辺ごとに Python のオブジェクトを作るため、桁違いに遅い。
+    (Graph(edges=…) へ渡すと、途中のメモリが数倍になる)
+    """
     import igraph as ig
     g = ig.Graph(n=n)
-    m = len(edges)
-    for i in range(0, m, batch):
-        blk = np.asarray(edges[i : i + batch])
-        g.add_edges(list(zip(blk[:, 0].tolist(), blk[:, 1].tolist())))
-        if not quiet and (i // batch) % 20 == 0:
-            print(f"  igraph build {i + len(blk):,}/{m:,}", flush=True)
+    if len(edges):
+        g.add_edges(np.asarray(edges))
     return g
 
 
@@ -165,7 +167,8 @@ def cmd_dedup(dirs: Dirs, chunk: int = 10_000_000, edges_in: str = "edges_ns0.bi
     n_self = int((~mask).sum())
     keys = keys[mask]
     print(f"[dedup] sorting {len(keys):,} keys ...", flush=True)
-    uq = np.unique(keys)
+    keys.sort()      # その場で並べて重複を落とす(np.unique は数倍遅く、作業領域も要る)
+    uq = keys[np.append(True, keys[1:] != keys[:-1])] if len(keys) else keys
     del keys
     out_path = os.path.join(dirs.graph, out_name)
     out = np.empty(len(uq) * 2, dtype=np.int32)
@@ -190,10 +193,26 @@ def cmd_dedup(dirs: Dirs, chunk: int = 10_000_000, edges_in: str = "edges_ns0.bi
 
 # ------------------------------------------------------------------ detect --
 
+def _start_from(prev: Dirs, tag: str, article_ids: np.ndarray) -> list[int]:
+    """前回の生成物の分け方を、今回の記事の並びへ写す(前回に無い記事は単独にする)。"""
+    ids = np.load(prev.article_ids)
+    memb = np.load(prev.community_full / f"membership_{tag}.npy")
+    if len(ids) != len(memb):
+        raise RuntimeError(f"{prev.base}: 記事表と membership_{tag}.npy の件数が違います")
+    at = np.minimum(np.searchsorted(ids, article_ids), len(ids) - 1)
+    known = ids[at] == article_ids
+    if not known.any():
+        raise RuntimeError(f"{prev.base}: 今回と共通の記事がありません")
+    start = np.where(known, memb[at], int(memb.max()) + 1 + np.arange(len(at)))
+    print(f"[detect] 前回の分け方({prev.base})から始める: "
+          f"前回からある記事 {int(known.sum()):,} / 新しい記事 {int((~known).sum()):,}")
+    return np.unique(start, return_inverse=True)[1].tolist()
+
+
 def cmd_detect(dirs: Dirs, resolutions, max_edges: int = 0, seed: int = SEED,
-               force: bool = False, batch: int = 300_000, n_iterations: int = 3,
+               force: bool = False, n_iterations: int = 3,
                objective: str = "modularity", edges_name: str | None = None,
-               suffix: str = ""):
+               suffix: str = "", start: str | None = None):
     outdir = _full_dir(dirs)
     E = _load_undirected(dirs, edges_name)
     article_ids = _load_article_ids(dirs)
@@ -212,7 +231,7 @@ def cmd_detect(dirs: Dirs, resolutions, max_edges: int = 0, seed: int = SEED,
     if max_edges:
         print(f"[detect] SMOKE MODE: using first {total:,} of {len(E):,} edges")
     t0 = time.time()
-    g = _build_graph(n, E[:total] if max_edges else E, batch=batch, quiet=False)
+    g = _build_graph(n, E[:total])
     print(f"[detect] graph built: {g.vcount():,} nodes {g.ecount():,} edges "
           f"({time.time()-t0:.0f}s)", flush=True)
 
@@ -220,14 +239,16 @@ def cmd_detect(dirs: Dirs, resolutions, max_edges: int = 0, seed: int = SEED,
     meta = read_json(detect_meta_path, {}) or {"runs": {}}
     for res, tag, p in todo:
         t1 = time.time()
+        init = _start_from(Dirs(start), tag, article_ids) if start else None
         random.seed(seed)
-        cl = g.community_leiden(objective, resolution=res, n_iterations=n_iterations)
+        cl = g.community_leiden(objective, resolution=res, n_iterations=n_iterations,
+                                initial_membership=init)
         memb = np.asarray(cl.membership, dtype=np.int32)
         np.save(p, memb)
         sizes = np.bincount(memb)
         info = {
             "resolution": res, "objective": objective, "seed": seed,
-            "edges_file": edges_name or DEFAULT_EDGES, "tag": tag,
+            "edges_file": edges_name or DEFAULT_EDGES, "tag": tag, "start": start,
             "n_iterations": n_iterations, "n_nodes": int(n), "n_edges_used": int(total),
             "smoke": bool(max_edges),
             "n_communities": int(len(cl)), "modularity": float(cl.modularity),

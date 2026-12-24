@@ -72,7 +72,7 @@ def _load_active_layout_run() -> str:
     except FileNotFoundError:
         print(f"[paths][warn] {cfg} がありません(フォールバックを使用)",
               flush=True)
-    return "20261224_affinity"
+    return "20261224_dump202612"
 
 
 ACTIVE_LAYOUT_RUN = _load_active_layout_run()

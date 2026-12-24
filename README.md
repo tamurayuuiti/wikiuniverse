@@ -25,11 +25,11 @@
 
 ```bash
 python -m wu stages                     # 登録済みステージと入出力契約の一覧
-python -m wu plan all --base data       # 実行計画(dry-run。副作用なし)
-python -m wu run all --base data        # 正式チェーンの一括実行(resume: 生成物ありは skip)
-python -m wu run layout_global layout_local publish --base data --run <RUN>
+python -m wu plan all       # 実行計画(dry-run。副作用なし)
+python -m wu run all        # 正式チェーンの一括実行(resume: 生成物ありは skip)
+python -m wu run layout_global layout_local publish --run <RUN>
                                         # 部分的な実行(座標 run の生成 → 出版)
-python -m wu run audit_layout --base data   # 読み取り専用監査もステージ
+python -m wu run audit_layout   # 読み取り専用監査もステージ
 python -m wu run all --config configs/canonical.json \
     --set layout_global.r_expo=0.3333   # 実験腕: 設定ファイル + パラメータ上書き
 ```
@@ -56,10 +56,11 @@ wikiuniverse/
 ├── LICENSE                # プログラムのライセンス(MIT)
 ├── PROVENANCE.json        # 基準ダンプ(2026-09-02 版)の SHA-256
 ├── requirements.txt       # Python 依存(検証バージョン準拠)
-├── configs/               # 設定(追跡ファイル = 単一の真実源)
+├── configs/               # 設定(追跡ファイル = 単一の真実源。macros.json = 銀河団の名前と分野)
 │   ├── canonical.json     #   正式パイプラインの正準パラメータ(shared/defaults/stages)
 │   ├── publish.json       #   出版中の正典座標 run 名(ACTIVE_LAYOUT_RUN の真実源)
-│   └── fields.json        #   分野(銀河団 → 11 分野)と色
+│   ├── fields.json        #   分野の一覧と色
+│   └── macros.json        #   銀河団の名前・分野と、結びつける目印の記事
 ├── wu/                    # 本体パッケージ(ライブラリ + パイプライン基盤)
 │   ├── paths.py           # ★ データ配置の単一の真実源(Dirs。docstring に data/ ツリー
 │   │                      #   全体・4 分類・run/tag 命名規約。ACTIVE_LAYOUT_RUN は
@@ -128,9 +129,7 @@ wikiuniverse/
 │   └── test_synthetic / test_paths / test_bodylinks / test_catlinks / test_subdivide
 ├── viewer/                # React+TS+three ビューア
 ├── notebooks/poc_colab.ipynb  # Colab 実行版 PoC ノートブック(閲覧用)
-└── results/
-    ├── SUMMARY.md         # ★ 評価レポート(最新状態・テーマ別)
-    └── macro_label_overrides.json  # 銀河団ラベルのキュレーション表(正典。data/final/ へコピーして使用)
+└── results/SUMMARY.md     # ★ 評価レポート(最新状態・テーマ別)
 ```
 
 ### データ生成物(`--base data` 既定、Git 追跡対象外)
@@ -147,8 +146,7 @@ data/
 ├── community/   # [成果] Leiden 出力
 │   └── full/    #   フルグラフ run: membership_<tag>.npy, pairs, metrics, purity, clusters(L2)
 ├── final/       # [成果=契約] 銀河/マクロ台帳(build_galaxy_catalog → galaxies/macros/pairs)
-│                #   + macro_label_overrides.json(任意 = 銀河団ラベルの手動キュレーション。
-│                #     追跡下の正典コピーは results/macro_label_overrides.json)
+│                #   + macro_label_overrides.json(任意 = この分割だけの銀河団ラベルの上書き)
 ├── layout/      # [成果] 座標 run。1 run = 1 ディレクトリ(命名 <YYYYMMDD>_<slug>)
 │   └── <run>/   #   macro/galaxy/article_positions.parquet + layout_meta + preview + shards
 ├── atlas/       # [成果=配信] ビューア公開面: universe.json + stars.bin + index/(サーバ専用)
@@ -170,8 +168,8 @@ pip install -r requirements.txt   # numpy scipy pandas pyarrow matplotlib igraph
 
 BASE=data   # 作業ディレクトリ(dump ~1.2GB + edges ~1.2GB が生成される)
 
-python3 -m wu --base $BASE run download       # 既定4種 ~1.13GB(追加: --set download.files=…)
-python3 -m wu --base $BASE run parse --set parse.dump_date=2026-09-02
+python3 -m wu --base $BASE run download       # 約 6.3GB(一部だけ: --set download.files=page,redirect,linktarget,pagelinks)
+python3 -m wu --base $BASE run parse
 python3 -m wu --base $BASE run edges          # ~4分 (2vCPU) → edges_ns0.bin (1.14GB)
 python3 -m wu --base $BASE run stats          # 全グラフ次数・ハブ統計
 
@@ -201,12 +199,15 @@ tag/run 等は共通フラグ(`--galaxy-tag` 等)、ステージ固有値は `--
 python -m wu run dedup
 python -m wu run detect --set detect.max_edges=5000000 --set detect.force=true
 
-# 1) 無向一意化: 142.4M 有向 → 108.2M 無向一意(~4-6分、RAM ピーク ~4-5GB)
+# 1) 無向一意化: 142.4M 有向 → 108.2M 無向一意(約 20 秒)
 python -m wu run dedup
 
-# 2) 検出: igraph ネイティブ Leiden(グラフ構築 ~6-10分 + res ごと ~2-45分、RSS ~7-9GB)
+# 2) 検出: igraph ネイティブ Leiden(約 4 分、RAM ピーク 8.5GB)
 #    複数 resolution は 1 回の起動でまとめて実行(グラフ構築を共有)
 python -m wu run detect --set detect.resolutions=0.5,1.0,2.0
+#    データを新しくするときは、前回の生成物の分け方から始める(約 2 分)。白紙から始めると
+#    毎回違う分かれ方になり、良くない分かれ方に落ちることもある(→ LOCAL_SETUP.md §6)
+python -m wu --base data/next run detect --set detect.start=data
 
 # 3) 2 段階分割(本流): 一括 Leiden はモジュラリティ解像度限界(√2m ≈ 1.5万ノード未満を
 #    分解不能)とハブ支配により「数十個のマクロコミュニティ + 孤立ノード」になる。
@@ -253,11 +254,9 @@ pagelinks 表はトランスクルード(ナビボックス等)由来リンク�
 記事自身の wikitext 内の [[リンク]] のみから「真の記事グラフ」を構築する:
 
 ```bash
-python -m wu run download --set download.files=pages-articles   # 4.7GB(resume 対応)
-python -m wu run body_edges                        # ~15-25分、checkpoint resume 対応
-#   派生実験: --set body_edges.strip_refs=true(引用内リンクも除去)/
-#             --set body_edges.limit_pages=N(スモーク)
-#   再実行したい場合は graph/body_checkpoint.json を削除
+python -m wu run download --set download.files=articles   # 約 4.9GB(resume 対応)
+python -m wu run body_edges                        # 約 2 分半(12 並列)
+#   派生実験: --set body_edges.strip_refs=true(引用内リンクも除去)
 
 python -m wu run dedup --set dedup.edges_in=edges_body_directed.bin \
     --set dedup.out_name=edges_body_undirected.bin --set dedup.meta_name=dedup_body_meta.json
@@ -284,7 +283,7 @@ python -m wu.experiments.compare_body_vs_pagelinks --base data
 純度(top1_share)が高いほど「銀河の名前」をカテゴリから自動付与できる。
 
 ```bash
-python -m wu run download --set download.files=categorylinks   # 176MB
+python -m wu run download --set download.files=categorylinks   # 約 180MB
 python -m wu run categories                        # ~1-2分
 #   → graph/categories.parquet + graph/article_categories.bin
 
@@ -390,7 +389,7 @@ run 依存のアンカー方向だけ実行毎に数秒で再構築(bincount 蓄
 逐次分割と LPT 並列のビット一致を保証)。
 
 ```bash
-python -m wu run layout_local --base data --run <RUN>   # 推奨: 全銀河を並列
+python -m wu run layout_local --run <RUN>   # 推奨: 全銀河を並列
 #   前提: 同名 run の galaxy_positions.parquet が存在すること(先の layout_global で
 #   生成。無い場合はどちらの経路も再実行コマンドを示して即終了 = fail-fast)。
 #   **新しい run 名を使う際は必ず layout_global を先に実行する**
@@ -442,8 +441,8 @@ FR 正規化は **ロバスト**: 重心引き算 + scale=p98 + 外れ値の球�
 座標 run を公開面(`data/atlas/`)へ出版し、ビューアを起動する:
 
 ```bash
-python -m wu run body_edges --base data   # 初回のみ(本文リンク。無くても動くが質が落ちる)
-python -m wu run publish --base data      # 約 15 秒。--run 既定 = 正典 run(configs/publish.json)
+python -m wu run body_edges   # 初回のみ(本文リンク。無くても動くが質が落ちる)
+python -m wu run publish      # 約 15 秒。--run 既定 = 正典 run(configs/publish.json)
 cd viewer && npm install && npm run build && cd ..
 python -m wu serve                        # http://127.0.0.1:8000/
 ```
@@ -452,13 +451,14 @@ python -m wu serve                        # http://127.0.0.1:8000/
 (http://localhost:5173 。`/atlas` と `/api` は :8000 へ転送される。別のポートなら環境変数
 `WU_SERVER` で指す)。
 
-銀河団ラベルは `data/final/macro_label_overrides.json`(手動キュレーション・任意)の非空 label が
-優先される。正典コピーは `results/macro_label_overrides.json`(`data/final/` へコピーして使う)。
-テンプレ再生成: `python -m wu run audit_names --set audit_names.dump_macro_labels=true`
+銀河団の名前と分野は `configs/macros.json` が決める。分割をやり直すと銀河団の番号は変わるため、
+番号ではなく目印の記事で結びつける(目印は元の銀河団の大きさで重みを付けて数える)。新しく現れて名前の無い銀河団は `publish` のログに出るので、
+このファイルへ足す。その分割だけの名前は `data/final/macro_label_overrides.json`(任意)が優先される
+(テンプレ: `python -m wu run audit_names --set audit_names.dump_macro_labels=true`)。
 
 ### できること
 
-- **眺める**: 記事 1 つが星 1 つ。1,516,326 の星を常に全部描く。色は 11 の分野、明るさは
+- **眺める**: 記事 1 つが星 1 つ。約 153 万の星を常に全部描く。色は 11 の分野、明るさは
   被リンク数。左下の分野で絞り込める。近づくほど、銀河・記事の名前が現れる。
 - **さがす**(`/` キー): 全記事が対象。リダイレクト(別名)、ひらがな・カタカナ、全角・半角を
   区別しない。
@@ -480,7 +480,7 @@ python -m wu serve                        # http://127.0.0.1:8000/
 - **星番号**: 銀河順、銀河内は被リンクの多い順。索引・API・ビューアはすべてこの番号を使う。
   出版のたびに変わりうるので、URL にはタイトルを使う。
 - `universe.json`: 分野・銀河団・銀河の台帳。`stars.bin`: 全記事の位置(銀河中心からの相対、
-  int16×3)と明るさ(u8)。計 10.6MB で、ブラウザが読むのはこの 2 つだけ。
+  int16×3)と明るさ(u8)。計約 11MB で、ブラウザが読むのはこの 2 つだけ。
 - `index/`: リンクの CSR・タイトル・別名ハッシュ(約 720MB)。サーバが mmap し、配信はしない。
 - API(`/api/`): `search` / `article` / `brief` / `lookup` / `titles` / `routes` / `picks`。
 
@@ -491,7 +491,7 @@ python -m wu serve                        # http://127.0.0.1:8000/
 
 ```bash
 cd viewer && npm run build:site && cd ..  # 静的サイト版の画面(viewer/dist-site)
-python -m wu run site                     # data/site/ を生成(日本語版全体で約 20 分。約 510 MB)
+python -m wu run site                     # data/site/ を生成(日本語版全体で約 10 分、512 MB)
 python -m wu serve --site                 # 公開先と同じ条件で確かめる
 ```
 
@@ -505,7 +505,7 @@ python -m wu serve --site                 # 公開先と同じ条件で確かめ
 
 - **最短・別の道**(`viewer/src/data/site/route.ts`): 両端から広げた 2 つの波面を結ぶリンクを、
   重みの軽い記事から読む。残りをどう組み合わせても今の道に勝てないと分かったら止める。
-  両端に選ばれやすい約 5,600 記事は、2 歩で行ける記事の表(`two` の棚。計約 163 MB)を
+  両端に選ばれやすい約 5,600 記事は、2 歩で行ける記事の表(`two` の棚。計約 166 MB)を
   書き出しのときに作っておき、つながる所だけを確かめる。3 歩の航路の要求は、これで中央値
   約 220 回から約 20 回に減る。対象の広さは `wu/atlas/site.py` の `TWO_IN` で変えられる。
   最短の道だけをすぐに引く。別の道はさらに 100 回前後の読み取りが要るので、画面で頼まれてから探し、
@@ -608,7 +608,7 @@ out_ratio・conductance・サイズの分布、コミュニティ間エッジ to
 ## 既知の注意点
 
 - pagelinks は**テンプレート展開後**のリンクを含む(平均次数 94 の主因)。本文リンクのみの
-  グラフは `body-edges`(XML 4.7GB)で構築可能(上掲セクション)。両者の使い分けが
+  グラフは `body-edges`(記事本文の XML)で構築可能(上掲セクション)。両者の使い分けが
   確定条件(results/SUMMARY.md §9)。
 - 赤リンク 15.2M は保存層で破棄(ダンプに実体がないため)。将来「赤リンク=未誕生の星」として復元するなら linktarget 表(7M ns0 タイトル)から可能。
 - BFS サブセットの out-link 方向のみ(バックリンク BFS は未実装)。

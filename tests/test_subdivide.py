@@ -28,7 +28,7 @@ def main():
     build_fixtures()
 
     from wu.paths import Dirs
-    from wu.dumpio import FILES
+    from wu.dumpio import FILES, read_json
     from wu.sqlparse import (build_linktarget_artifacts, build_page_artifacts,
                              build_redirect_artifacts)
     from wu.buildedges import build_edges
@@ -48,6 +48,34 @@ def main():
 
     outdir = rfl._full_dir(dirs)
     memb0 = np.load(os.path.join(outdir, "membership_res1.npy"))
+
+    # 前回の分け方から始める: 顔ぶれを引き継ぎ、前回より悪い分け方にはしない
+    prev = Dirs(os.path.join(BASE, "prev"))
+    prev.ensure_core()
+    ids = np.load(dirs.article_ids)
+    old = np.arange(len(ids)) % 7 != 0                  # 残りは「新しい記事」
+    np.save(prev.article_ids, ids[old])
+    np.save(os.path.join(rfl._full_dir(prev), "membership_res1.npy"),
+            (memb0.max() - memb0[old]).astype(np.int32))    # 番号は違ってよい
+    start = np.array(rfl._start_from(prev, "res1", ids))
+    assert len(set(start[~old])) == int((~old).sum())       # 新しい記事は単独から
+    assert not set(start[~old]) & set(start[old])
+    pairs = set(zip(start[old].tolist(), memb0[old].tolist()))
+    assert len(pairs) == len(set(memb0[old].tolist())) == len(set(start[old].tolist()))
+    def mod():
+        return read_json(os.path.join(outdir, "detect_meta.json"))["runs"]["res1"]["modularity"]
+    cold = mod()
+    np.save(prev.article_ids, ids)
+    np.save(os.path.join(rfl._full_dir(prev), "membership_res1.npy"), memb0)
+    rfl.cmd_detect(dirs, [1.0], force=True, start=str(prev.base))
+    assert mod() >= cold - 1e-9, (mod(), cold)
+    np.save(prev.article_ids, ids[old])                     # 記事表と分け方の件数が食い違う
+    try:
+        rfl.cmd_detect(dirs, [1.0], force=True, start=str(prev.base))
+        raise AssertionError("件数の違う前回は使えないはず")
+    except RuntimeError as e:
+        assert "件数が違います" in str(e), e
+    np.save(os.path.join(outdir, "membership_res1.npy"), memb0)
 
     # forced fine subdivision: every piece must end up <= 4 nodes
     meta = rfl.cmd_subdivide(dirs, "res1", min_size=3, max_galaxy=4,

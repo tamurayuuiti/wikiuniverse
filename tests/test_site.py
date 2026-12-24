@@ -128,7 +128,7 @@ def answers(at, titles):
 def check_related(d, at):
     """書き出しに使うまとめ計算が、1 件ずつの計算と同じ記事を選ぶ。"""
     work = d.ensure(d.site / "work")
-    np.save(work / "ones.npy", np.ones(len(at.out_idx)))
+    site._prepare_related(d.atlas, work)
     site._init_related(d.atlas, work)
     got = site.related_ids(0, N)
     for i in range(N):

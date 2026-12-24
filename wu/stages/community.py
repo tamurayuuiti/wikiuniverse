@@ -57,6 +57,8 @@ def run_dedup(ctx) -> None:
         Param("edges_name", str, None,
               "エッジファイル名(既定: edges_undirected_unique.bin)"),
         Param("suffix", str, "", "タグの追加サフィックス(例 _B40)"),
+        Param("start", str, None,
+              "前回の生成物の base。その分け方から始め、銀河団の顔ぶれを保つ(既定: 白紙から)"),
     ),
     inputs=("graph.edges_undirected",),
     outputs=("community.membership",),
@@ -71,7 +73,8 @@ def run_detect(ctx) -> None:
     cmd_detect(ctx.dirs, res, max_edges=ctx.params["max_edges"],
                seed=ctx.params["seed"], force=ctx.params["force"],
                objective=ctx.params["objective"],
-               edges_name=ctx.params["edges_name"], suffix=ctx.params["suffix"])
+               edges_name=ctx.params["edges_name"], suffix=ctx.params["suffix"],
+               start=ctx.params["start"])
 
 
 @stage(

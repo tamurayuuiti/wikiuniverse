@@ -437,6 +437,42 @@ def build_anchor_dirs(prep: dict, memb: np.ndarray, centers: np.ndarray,
     return dirv, conf
 
 
+def run_anchors(prep: dict, memb: np.ndarray, centers: np.ndarray, mode: str,
+                ratio: float) -> dict:
+    """この座標 run のアンカー(全記事ぶん)。銀河中心に依存するので run ごとに作る。"""
+    if mode == "sector":
+        dirv, conf = build_anchor_dirs(prep, memb, centers, len(memb), ratio=ratio)
+        return {"dir": dirv, "conf": conf}
+    return {"sum": build_anchors(prep, memb, centers, len(memb))}
+
+
+def _shared_anchor(job_spec: str, key: str) -> str:
+    """並列ランチャが 1 度だけ作り、全ジョブがメモリマップするアンカーのパス。"""
+    return os.path.join(os.path.dirname(job_spec), f"anchor_{key}.npy")
+
+
+def load_centers(lay_dir: str):
+    """銀河の (中心, 半径)。"""
+    import pyarrow.parquet as pq
+    gpos = pq.read_table(os.path.join(lay_dir, "galaxy_positions.parquet")).to_pydict()
+    return (np.stack([gpos["x"], gpos["y"], gpos["z"]], axis=1).astype(np.float64),
+            np.asarray(gpos["radius"], np.float64))
+
+
+def share_anchors(dirs: Dirs, tag: str, lay_dir: str, par_dir: str, mode: str,
+                  ratio: float) -> None:
+    """アンカーを作ってジョブのディレクトリへ置く。
+
+    全記事のクロスペア(数千万行)の並べ替えなので、ジョブごとに作ると時間も
+    メモリもジョブ数倍になる。
+    """
+    memb = np.load(dirs.community_full / f"membership_{tag}.npy")
+    centers, _ = load_centers(lay_dir)
+    for k, v in run_anchors(load_prep(_prep_paths(dirs, tag)), memb, centers,
+                            mode, ratio).items():
+        np.save(_shared_anchor(os.path.join(par_dir, "x"), k), v)
+
+
 def _rank_quantile(v: np.ndarray) -> np.ndarray:
     """銀河内ランク分位 [0, 1](銀河サイズに対してスケールフリー。
     固定の ext/20 飽和の置き換え)。"""
@@ -569,8 +605,6 @@ def main(a=None):
     os.makedirs(shard_dir, exist_ok=True)
     t0 = time.time()
 
-    import pyarrow.parquet as pq
-
     memb_path = str(dirs.community_full / f"membership_{a.galaxy_tag}.npy")
     edges_path = os.path.join(dirs.graph, "edges_undirected_unique.bin")
     memb = np.load(memb_path)
@@ -596,9 +630,7 @@ def main(a=None):
         write_json(os.path.join(lay_dir, "layout_local_meta.json"), meta)
         return
 
-    gpos = pq.read_table(gpos_path).to_pydict()
-    centers = np.stack([gpos["x"], gpos["y"], gpos["z"]], axis=1).astype(np.float64)
-    radii = np.asarray(gpos["radius"], np.float64)
+    centers, radii = load_centers(lay_dir)
 
     offs = np.asarray(prep["offs"])
     buf = prep["buf"]
@@ -628,15 +660,16 @@ def main(a=None):
     anchor_secs = 0.0
     if to_do:
         ta = time.time()
-        print(f"[local] building {a.anchor_mode} anchors from "
-              f"{len(prep['cu']):,} grouped cross rows ...", flush=True)
         ext_deg = np.asarray(prep["ext"])
         int_deg = np.asarray(prep["int"])
-        if a.anchor_mode == "sector":
-            anchor_dir, anchor_conf = build_anchor_dirs(
-                prep, memb, centers, n, ratio=a.sector_ratio)
+        if a.job_spec:
+            anchors = {k: np.load(_shared_anchor(a.job_spec, k), mmap_mode="r")
+                       for k in (("dir", "conf") if a.anchor_mode == "sector" else ("sum",))}
         else:
-            anchor = build_anchors(prep, memb, centers, n)
+            print(f"[local] building {a.anchor_mode} anchors from "
+                  f"{len(prep['cu']):,} grouped cross rows ...", flush=True)
+            anchors = run_anchors(prep, memb, centers, a.anchor_mode, a.sector_ratio)
+        anchor, anchor_dir, anchor_conf = (anchors.get(k) for k in ("sum", "dir", "conf"))
         anchor_secs = round(time.time() - ta, 1)
         print(f"[local] anchors from prep ({len(prep['cu']):,} grouped rows) "
               f"in {anchor_secs}s", flush=True)

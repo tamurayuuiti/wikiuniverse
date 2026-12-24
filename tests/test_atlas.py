@@ -239,8 +239,23 @@ def check_rules():
     for t in ("ラーメン", "量子力学", "一覧性", "天文学"):
         assert not naming.is_crossroad(t), t
     assert naming.normalize("ﾃﾞｰﾀ ベース") == naming.normalize("データベース")
-    fields, field_of = naming.load_fields()
-    assert all(0 <= v < len(fields) for v in field_of.values())
+    # 銀河団の設定: 目印の記事で、番号の変わった銀河団へ結びつく
+    fields, known = naming.load_fields()
+    assert all(0 <= ent["field"] < len(fields) - 1 and ent["anchors"] for ent in known)
+    assert len({ent["label"] for ent in known}) == len(known)
+    known = [{"label": "山", "field": 0, "size": 50, "anchors": ["a", "b", "c", "d", "e"]},
+             {"label": "海", "field": 1, "size": 30, "anchors": ["f", "g", "h"]},
+             {"label": "空", "field": 1, "size": 9, "anchors": ["消えた記事"]}]
+    where = {"a": 7, "b": 7, "c": 7, "d": 2, "e": 2, "f": 5, "g": 5, "h": 7}
+    label, field = naming.place_macros(known, where)
+    assert label == {7: "山", 5: "海"}, label       # 分かれた 2 には同じ名前を付けない
+    assert field == {7: 0, 2: 0, 5: 1}, field
+    # 大きな銀河団に吸収された小さな銀河団は、目印が揃っていても全体の名前にならない
+    small = {"label": "池", "field": 1, "size": 6, "anchors": ["p", "q", "r", "s"]}
+    label, field = naming.place_macros([*known, small],
+                                       {"a": 7, "b": 7, **dict.fromkeys("pqrs", 7)})
+    assert (label, field) == ({7: "山"}, {7: 0}), (label, field)
+    assert naming.place_macros(known, {}) == ({}, {})
     # 形づくり: 球に収まり、決定的で、近傍をある程度保つ
     P = np.random.default_rng(0).normal(size=(900, 3)) * 0.3
     P /= np.maximum(1, np.linalg.norm(P, axis=1))[:, None]

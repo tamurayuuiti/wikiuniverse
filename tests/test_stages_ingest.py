@@ -2,12 +2,16 @@
 
 チェーン: 合成ダンプ fixture(test_synthetic.build_fixtures)→ runner.plan/execute
 → 成果物の実体・内容・resume(skip)・manifest・パラメータ流通・fail-fast 案内を検証。
-ネットワーク不要(download ステージは実行せず、skip 判定のみ確認)。数秒。
+ネットワーク不要(download は、手元に立てた偽の配布元から取得する)。数秒。
 """
+import hashlib
 import json
 import os
 import shutil
 import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -24,7 +28,93 @@ from wu.pipeline import artifacts, config as pcfg, runner  # noqa: E402
 from wu.pipeline.stage import get  # noqa: E402
 
 
+def check_download():
+    """取得: 揃った最新の日付を選ぶ・続きから・ハッシュ照合・日付を混ぜない。"""
+    from wu import dumpio
+    big = bytes(range(256)) * 9000
+    new, old = "20990201", "20990101"
+    web, asked = {}, []
+
+    def release(d, body, status="done"):
+        def ent(name, data):
+            web[f"/{d}/{name}"] = data
+            return {name: {"size": len(data), "sha1": hashlib.sha1(data).hexdigest()}}
+        part = f"jawiki-{d}-pages-articles-multistream"
+        web[f"/{d}/dumpstatus.json"] = json.dumps({"jobs": {
+            "pagetable": {"status": "done", "files": ent(f"jawiki-{d}-page.sql.gz", body)},
+            "articlesmultistreamdump": {"status": status, "files": {
+                **ent(f"{part}10.xml-p900p9999.bz2", b"b" + body),
+                **ent(f"{part}2.xml-p30p{d[4:6]}00.bz2", b"a" + body),
+                **ent(f"{part}-index2.txt-p30p{d[4:6]}00.bz2", b"index")}}}}).encode()
+    release(old, big)
+    release(new, b"n" + big, status="in-progress")
+    web["/"] = f'<a href="{old}/">x</a><a href="{new}/">x</a><a href="latest/">x</a>'.encode()
+
+    class Fake(BaseHTTPRequestHandler):
+        def do_GET(self):
+            data, at = web.get(self.path), 0
+            if data is None:
+                return self.send_error(404)
+            if r := self.headers.get("Range"):
+                at = int(r[6:-1])
+            asked.append((self.path.rsplit("/", 1)[1], at))
+            self.send_response(206 if at else 200)
+            self.end_headers()
+            self.wfile.write(data[at:])
+
+        def log_message(self, *_a):
+            pass
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    host, dumpio.DUMP_HOST = dumpio.DUMP_HOST, f"http://127.0.0.1:{srv.server_port}/"
+    quiet = {"log": lambda *_a: None}
+    d = tempfile.mkdtemp(prefix="wu_dump_")
+    page = os.path.join(d, "jawiki-latest-page.sql.gz")
+
+    def fails(word, *a, **k):
+        try:
+            dumpio.download_all(*a, **k, **quiet)
+        except RuntimeError as e:
+            assert word in str(e), e
+        else:
+            raise AssertionError("エラーになるはず: " + word)
+    try:
+        with open(f"{page}.{old}.part", "wb") as f:     # 途中まで取得した続き
+            f.write(big[:1000])
+        assert dumpio.download_all(["page", "articles"], d, **quiet) == old
+        assert (f"jawiki-{old}-page.sql.gz", 1000) in asked, asked
+        assert open(page, "rb").read() == big and dumpio.dump_date(d) == "2099-01-01"
+        got = dumpio.dump_files(d, "articles")          # 索引を除き、記事の範囲順
+        assert [open(p, "rb").read()[:1] for p in got] == [b"a", b"b"], got
+        asked.clear()
+        dumpio.download_all(["page", "articles"], d, **quiet)   # 新しい日付が揃うまでは取得済みで足りる
+        assert [n for n, _ in asked if "page" in n] == [], asked
+
+        release(new, b"n" + big)
+        fails("日付が違います", ["page"], d)              # 一部だけを新しい日付にしない
+        assert open(page, "rb").read() == big
+        assert dumpio.download_all(["page", "articles"], d, **quiet) == new
+        assert open(page, "rb").read() == b"n" + big
+        assert len([f for f in os.listdir(d) if "articles" in f]) == 2   # 範囲の変わった分は消える
+
+        e = tempfile.mkdtemp(prefix="wu_dump_")
+        with open(os.path.join(e, dumpio.FILES["redirect"]), "wb") as f:
+            f.write(b"?")
+        fails("日付の記録", ["page"], e)
+        web[f"/{new}/jawiki-{new}-page.sql.gz"] = b"x" + big    # 記録と違う中身
+        nap, dumpio.time.sleep = dumpio.time.sleep, lambda _s: None
+        try:
+            fails("一致しません", ["page"], tempfile.mkdtemp(prefix="wu_dump_"))
+        finally:
+            dumpio.time.sleep = nap
+    finally:
+        dumpio.DUMP_HOST = host
+        srv.shutdown()
+        srv.server_close()
+
+
 def main():
+    check_download()
     if os.path.exists(BASE):
         shutil.rmtree(BASE)
     build_fixtures()

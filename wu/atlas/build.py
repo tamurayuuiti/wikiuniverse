@@ -61,8 +61,10 @@ def _load_links(dirs: Dirs, ids: np.ndarray, source: str):
     return source, s[ok], d[ok]
 
 
-def _macro_labels(dirs: Dirs, mac: dict) -> list[str]:
+def _macro_labels(dirs: Dirs, mac: dict, known: dict[int, str]) -> list[str]:
     labels = [naming.display(str(t).split(",")[0][:16]) for t in mac["rep_titles"]]
+    for m, label in known.items():
+        labels[m] = label
     path = dirs.final / "macro_label_overrides.json"
     if path.exists():
         with open(path, encoding="utf-8") as f:
@@ -195,10 +197,22 @@ def main(a) -> None:
     labels = naming.galaxy_labels(cat["name"], cat["name_source"],
                                   cat["rep_titles"],
                                   [[title[i] for i in r] for r in reps])
-    fields, field_of = naming.load_fields()
-    mlabel = _macro_labels(dirs, mac)
+    fields, known = naming.load_fields()
+    macro_id = np.asarray(cat["macro_id"], np.int64)
+    marks = {t for ent in known for t in ent["anchors"]}
+    label_of, field_of = naming.place_macros(
+        known, {t: int(macro_id[gal[i]]) for i, t in enumerate(title)
+                if t in marks and macro_id[gal[i]] >= 0})
+    mlabel = _macro_labels(dirs, mac, label_of)
     eff = [i for i in range(len(mac["macro_id"])) if not mac["is_dust"][i]]
     mrow = {m: k for k, m in enumerate(eff)}
+    lost = [ent["label"] for ent in known if ent["label"] not in label_of.values()]
+    log(f"銀河団: 名前 {len(label_of)}/{len(eff)} 分野 {len(field_of)}/{len(eff)}"
+        + (f" / 行き先の無い名前: {'、'.join(lost)}" if lost and label_of else ""))
+    for m in sorted(eff, key=lambda m: -mac["n_articles"][m]):
+        if label_of and mac["n_articles"][m] >= 100 and m not in label_of:
+            log(f"  configs/macros.json に無い銀河団: {mlabel[m]}({mac['n_articles'][m]:,} 記事, "
+                f"分野 {fields[field_of.get(m, len(fields) - 1)]['name']})")
     size = np.asarray(cat["n_articles"], np.float64)
     near = []
     # 年や日付ばかりの銀河は、どことも繋がるので「となり」には挙げない。
