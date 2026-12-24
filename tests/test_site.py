@@ -27,7 +27,8 @@ import numpy as np  # noqa: E402
 
 from wu.atlas import naming, site  # noqa: E402
 from wu.atlas.build import _csr  # noqa: E402
-from wu.atlas.query import Atlas  # noqa: E402
+from wu.atlas.kin import Kin  # noqa: E402
+from wu.atlas.query import RELATED, Atlas  # noqa: E402
 from wu.atlas.serve import make_site_server  # noqa: E402
 from wu.paths import Dirs  # noqa: E402
 from wu.sqlparse import h64  # noqa: E402
@@ -125,21 +126,20 @@ def answers(at, titles):
     }
 
 
-def check_related(d, at):
+def check_related(at):
     """書き出しに使うまとめ計算が、1 件ずつの計算と同じ記事を選ぶ。"""
-    work = d.ensure(d.site / "work")
-    site._prepare_related(d.atlas, work)
-    site._init_related(d.atlas, work)
-    got = site.related_ids(0, N)
+    num, got, score, *_ = Kin(at, 2).solve(0, N)
     for i in range(N):
         rel = at.related(i, 60)                # 続きまで求め、点数で確かめる
-        want = [r["id"] for r in rel[:site.RELATED]]
-        assert len(got[i]) == len(set(got[i].tolist())) == len(want), (i, got[i], want)
+        want = [r["id"] for r in rel[:RELATED]]
+        mine = got[i, :num[i]].tolist()
+        assert len(set(mine)) == len(mine) == len(want), (i, mine, want)
         # 選んだ記事が違ってよいのは、最後の 1 件と同点(表示の桁で)の場合だけ
-        score = {r["id"]: r["score"] for r in rel}
-        for x in set(got[i].tolist()) ^ set(want):
-            assert abs(score[x] - rel[len(want) - 1]["score"]) < 0.0011, (i, x, got[i], want)
-    site._W.clear()
+        known = {r["id"]: r["score"] for r in rel}
+        for k, x in enumerate(mine):
+            assert abs(score[i, k] / score[i, 0] - rel[k]["score"]) < 0.0011, (i, mine, want)
+        for x in set(mine) ^ set(want):
+            assert abs(known[x] - rel[len(want) - 1]["score"]) < 0.0011, (i, x, mine, want)
 
 
 def check_two(d, at):
@@ -195,7 +195,7 @@ def check_http():
 def main():
     d = write_world()
     at = Atlas(d.atlas)
-    check_related(d, at)
+    check_related(at)
     check_two(d, at)
     site.TWO_IN, site.TWO_OUT = 3, 5      # 小さな宇宙でも、2 歩先の表を持つ記事を作る
     args = Namespace(base=BASE, jobs=2, force=False, piece=60, block=40)
@@ -213,7 +213,6 @@ def main():
     for name, files in H["shelves"].items():
         for k, size in enumerate(files):
             assert (d.site / "d" / H["version"] / f"{name}.{k}.bin").stat().st_size == size
-    assert not (d.site / "d" / "work").exists()
     check_stars(d, H)
     check_http()
 

@@ -3,11 +3,11 @@
 //
 // 注意:
 // - 通信(Read)は外から渡す。ブラウザでは worker.ts、照合では tests/site.check.ts。
-// - 関連記事の点数と理由の式は wu/atlas/query.py の related / _shared と同じ。
-//   どの記事を挙げるかだけは、書き出しのときに決めてある(rel の棚)。
+// - 関連記事は、点数・理由・つながりまで書き出しのときに決めてある(rel の棚)。記事を
+//   開くのに読むのは、その記事のリンクと関連記事の行、次に題名の 2 往復だけ。
 
 import type { Article, Brief, Option, Related, SearchHit, Stop } from '../api.ts'
-import { Varints, inflate } from './codec.ts'
+import { Varints, bit, inflate } from './codec.ts'
 import { Graph } from './graph.ts'
 import type { Place } from './graph.ts'
 import { Names } from './names.ts'
@@ -18,7 +18,7 @@ import { Shelf } from './shelf.ts'
 import type { Read } from './shelf.ts'
 
 /** 読めるデータの形式の版(wu/atlas/site.py の FORMAT と揃える)。 */
-export const FORMAT = 3
+export const FORMAT = 4
 
 export interface Head {
   format: number
@@ -32,8 +32,6 @@ export interface Head {
   shelves: Record<string, number[]>
 }
 
-const SHARED_CAP = 20_000
-const SHARED_MAX = 3000
 const LINKS = 150
 const STOP_LINKS = 60
 const ALTERNATIVES = 2
@@ -41,21 +39,18 @@ const QUIET_CAPS = [150, 600, 5000]
 const TWO_STEP = 3
 const TWO_LEVELS = 4
 
-type Picks = Record<'any' | 'known', [id: number, title: string, galaxy: number][]>
+/** つながりの印(自分からのリンク = 1、相手からのリンク = 2)。 */
+const LINK: Related['link'][] = ['none', 'out', 'in', 'both']
 
-/** 昇順の 2 つの列に共通する値。 */
-function common(a: ArrayLike<number>, b: ArrayLike<number>): number[] {
-  const out: number[] = []
-  for (let i = 0, j = 0; i < a.length && j < b.length;) {
-    if (a[i] === b[j]) {
-      out.push(a[i])
-      i++
-      j++
-    } else if (a[i] < b[j]) i++
-    else j++
-  }
-  return out
+/** 関連記事 1 件(題名を付ける前)。why は理由として見せる共通点。 */
+interface Kin {
+  j: number
+  score: number
+  link: Related['link']
+  why: number[]
 }
+
+type Picks = Record<'any' | 'known', [id: number, title: string, galaxy: number][]>
 
 const has = (sorted: Int32Array, v: number): boolean => {
   let lo = 0
@@ -173,77 +168,63 @@ export class Library {
   async article(id: number, live: () => void = () => {}): Promise<Article> {
     this.check(id)
     const { g } = this
-    const [out, inn, outdeg, rel] = await Promise.all([
-      g.out.of([id]).then(f => f(id)), g.in.of([id]).then(f => f(id)), g.outdeg(),
-      this.rel.open().then(() => this.rel.rows([id])),
-    ])
+    const [out, row] = await Promise.all([g.out.of([id]).then(f => f(id)), this.relRow(id)])
     live()
-    const ids = this.relatedIds(id, out, inn, rel(id))
-    // 題名は後で使う。相手が分かった時点で、リンクと一緒に読み始める。
-    const [outOf, inOf] = await Promise.all([g.out.of(ids), g.in.of(ids), this.names.raw([id, ...ids])])
-    live()
-
-    // 共通点とその重み: 同じ記事へ言及しているか / 同じ記事から言及されているか。
-    const weights = (list: Int32Array, deg: Int32Array, scale: number): Map<number, number> => {
-      let m = [...list].filter(v => deg[v] <= SHARED_CAP && !g.isCross(v))
-      if (m.length > SHARED_MAX) m = m.sort((a, b) => deg[a] - deg[b] || a - b).slice(0, SHARED_MAX)
-      return new Map(m.map(v => [v, scale / Math.log(2 + deg[v])]))
-    }
-    const wOut = weights(out, g.indeg, 1)
-    const wIn = weights(inn, outdeg, 25 / (25 + out.length))
-    const mutual = common(out, inn)
-
-    const found = ids.map(j => {
-      const shared: [via: number, w: number][] = []
-      for (const v of common(out, outOf(j))) if (wOut.has(v)) shared.push([v, wOut.get(v) as number])
-      for (const v of common(inn, inOf(j))) if (wIn.has(v)) shared.push([v, wIn.get(v) as number])
-      const to = has(out, j)
-      const from = has(inn, j)
-      let score = shared.reduce((s, [, w]) => s + w, 0) + (to ? 0.6 : 0) + (from ? 0.4 : 0)
-      score /= Math.sqrt(outdeg[j] + 2 * Math.sqrt(g.indeg[j]) + 25)
-      if (to && from) score *= 2
-      // 理由として見せるのは、珍しいだけでなく多少は知られた共通点。
-      const known = ([v, w]: [number, number]): number => w * Math.min(1, g.indeg[v] / 40)
-      const why = [...new Set(shared.sort((a, b) => known(b) - known(a)).map(([v]) => v))]
-        .filter(v => v !== id && v !== j).slice(0, 3)
-      const link: Related['link'] = to && from ? 'both' : to ? 'out' : from ? 'in' : 'none'
-      return { j, score, link, why }
-    }).sort((a, b) => b.score - a.score)
-
-    const title = await this.names.titles([id, ...ids, ...found.flatMap(f => f.why)])
-    const at = new Map(found.map((f, k) => [f.j, k]))
-    const web = new Map<number, [number, number]>()
-    found.forEach((f, k) => {
-      for (const v of outOf(f.j)) {
-        const m = at.get(v)
-        if (m !== undefined && m !== k) web.set(Math.min(k, m) * 100 + Math.max(k, m), [Math.min(k, m), Math.max(k, m)])
-      }
-    })
+    const { mutual, found, web } = this.parseRel(id, out, row)
+    const title = await this.names.titles([id, ...found.flatMap(f => [f.j, ...f.why])])
     return {
       id, title: title(id), galaxy: g.galaxy[id],
-      out: out.length, in: inn.length, mutual: mutual.length,
+      out: out.length, in: g.indeg[id], mutual,
       related: found.map(f => ({
-        id: f.j, title: title(f.j), galaxy: g.galaxy[f.j],
-        score: Math.round((f.score / found[0].score) * 1000) / 1000, link: f.link, shared: f.why.map(title),
+        id: f.j, title: title(f.j), galaxy: g.galaxy[f.j], score: f.score, link: f.link, shared: f.why.map(title),
       })),
-      web: [...web].sort(([a], [b]) => a - b).map(([, pair]) => pair),
+      web,
       links: g.famous(out, LINKS),
     }
   }
 
-  /** 関連記事の行を読む: リンクの相手なら(両方向を合わせた表の)何番目か、ほかは番号の差。 */
-  private relatedIds(
-    id: number, out: Int32Array, inn: Int32Array, [piece, row]: [{ b: Uint8Array; rows: number }, number],
-  ): number[] {
-    const v = new Varints(piece.b)
-    for (let r = 0; r < row; r++) for (let n = v.next() + v.next(); n > 0; n--) v.next()
-    const near = v.next()
-    const far = v.next()
-    const all = Int32Array.from(new Set([...out, ...inn])).sort()
-    const ids: number[] = []
-    for (let i = 0, k = 0; i < near; i++) ids.push(all[(k += v.next())])
-    for (let i = 0, x = id; i < far; i++) ids.push((x += v.signed()))
-    return ids
+  /** 関連記事の行(小片 = 各行の長さ、続けて行)。 */
+  private async relRow(id: number): Promise<Uint8Array> {
+    await this.rel.open()
+    const [{ b, rows }, at] = (await this.rel.rows([id]))(id)
+    const v = new Varints(b)
+    let from = 0
+    let size = 0
+    for (let r = 0; r < rows; r++) {
+      const n = v.next()
+      if (r < at) from += n
+      else if (r === at) size = n
+    }
+    return b.subarray(v.at + from, v.at + from + size)
+  }
+
+  /** 行の中身(形は wu/atlas/kin.py の encode)。 */
+  private parseRel(id: number, out: Int32Array, row: Uint8Array): { mutual: number; found: Kin[]; web: [number, number][] } {
+    const v = new Varints(row)
+    const seen: number[] = []
+    // 記事: 出てきた順の番号 / リンク先の何番目か / 番号の差
+    const name = (): number => {
+      const x = v.next()
+      const k = Math.floor(x / 4)
+      if (x % 4 === 0) return seen[k]
+      const j = x % 4 === 1 ? out[k] : id + (k % 2 ? -(k + 1) / 2 : k / 2)
+      seen.push(j)
+      return j
+    }
+    const mutual = v.next()
+    const found: Kin[] = []
+    for (let n = v.next(), score = 1000; n > 0; n--) {
+      const x = v.next()
+      score -= x >> 4
+      const j = name()
+      found.push({ j, score: score / 1000, link: LINK[(x >> 2) & 3], why: Array.from({ length: x & 3 }, name) })
+    }
+    const marks = row.subarray(v.at)
+    const web: [number, number][] = []
+    for (let a = 0, at = 0; a < found.length; a++) {
+      for (let b = a + 1; b < found.length; b++, at++) if (bit(marks, at)) web.push([a, b])
+    }
+    return { mutual, found, web }
   }
 
   // ---- 航路 ------------------------------------------------------------------

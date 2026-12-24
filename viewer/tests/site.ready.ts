@@ -20,7 +20,7 @@ for (const p of [...parts, 'license.txt', 'third-party.txt']) await stat(join(si
 const head = JSON.parse(await readFile(join(site, 'site.json'), 'utf8')) as Head
 assert.equal(head.format, FORMAT, `画面が読めるデータの形式は ${FORMAT} です`)
 const data = join(site, 'd', head.version)
-for (const name of ['universe.json', 'indeg.bin', 'outdeg.bin', 'cross.bin', 'hop.bin', 'fine.bin', 'picks.json']) await stat(join(data, name))
+for (const name of ['universe.json', 'indeg.bin', 'cross.bin', 'hop.bin', 'fine.bin', 'picks.json']) await stat(join(data, name))
 for (const k of head.pos.slice(1).keys()) await stat(join(data, `pos.${k}.bin`))
 for (const [name, sizes] of Object.entries(head.shelves)) {
   await stat(join(data, `${name}.idx`))
