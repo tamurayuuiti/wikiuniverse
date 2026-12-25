@@ -14,6 +14,7 @@ import type { Article, Brief, Option, Plan, Stop } from '@/data/api'
 import { api } from '@/data/api'
 import { galaxyOf } from '@/data/atlas'
 import { thrifty } from '@/data/site/client'
+import { glance } from '@/data/wiki'
 import { stopsOf, useStore } from './store'
 import type { ArticleScene, Mode, RouteScene, State } from './store'
 
@@ -85,7 +86,7 @@ function detailOf(id: number, signal?: AbortSignal): Promise<Article> {
   return work
 }
 
-/** 記事へ飛び立ち、中身が届いたら足す。 */
+/** 記事へ飛び立ち、中身が届いたら足す(待っていることは、案内の中の置き場所が示す)。 */
 async function visit(to: Brief, record: boolean): Promise<void> {
   const signal = depart()
   const here: Brief = { id: to.id, title: to.title, galaxy: to.galaxy }
@@ -101,7 +102,7 @@ async function visit(to: Brief, record: boolean): Promise<void> {
     set({ trail: [...rest, b].slice(-TRAIL_MAX) })
     if (record) writeUrl(`a=${encodeURIComponent(b.title)}`)
   }
-  set({ mode: 'map', scene: { kind: 'article', article: here, detail: null }, started: true, hover: null, playing: false, busy: true })
+  set({ mode: 'map', scene: { kind: 'article', article: here, detail: null }, started: true, hover: null, playing: false, busy: false })
   if (here.title) sign(here)
   else {
     api.brief(here.id).then(b => {
@@ -116,8 +117,6 @@ async function visit(to: Brief, record: boolean): Promise<void> {
   } catch (e) {
     if (!signal.aborted) tell(e)
     update({ lost: true })
-  } finally {
-    if (!signal.aborted) set({ busy: false })
   }
 }
 
@@ -391,7 +390,7 @@ async function dress({ plan, pick }: RouteScene): Promise<void> {
   const full = await api.stops(stops.map(s => s.id)).catch(() => null) // 飾りなので、読めなくても旅は続く
   const { last, scene } = useStore.getState()
   if (!full || last?.plan.from.id !== plan.from.id || last.plan.to.id !== plan.to.id) return
-  const options = last.plan.options.map(o => (o.key === key ? { key, stops: full } : o))
+  const options = last.plan.options.map(o => (o.key === key ? { key, stops: full.map((s, i) => ({ ...s, quote: stops[i].quote })) } : o))
   const next = { ...last, plan: { ...last.plan, options } }
   set(scene === last ? { scene: next, last: next } : { last: next })
 }
@@ -449,6 +448,7 @@ export async function surprise(): Promise<void> {
   if (!api.prepare || thrifty() || spare) return
   spare = api.picks(1).then(([one]) => {
     detailOf(one.id).catch(() => undefined)
+    void glance(one.title)
     return one
   })
   spare.catch(() => {

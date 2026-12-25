@@ -198,9 +198,7 @@ export class Engine {
     this.applyWeights()
     const sc = s.scene
     // 着いたときには星が席に着いているよう、飛び立つ前に読み始める。
-    if (sc.kind === 'galaxy') this.seatStars([sc.gal])
-    else if (sc.kind === 'article') this.seatStars([sc.article.galaxy])
-    else if (sc.kind === 'route') this.seatStars(sc.plan.options.flatMap(o => o.stops.map(x => x.galaxy)))
+    this.foresee(sc)
     if (sc.kind === 'route' && p.scene.kind === 'route' && sc.at === p.scene.at && sc.pick === p.scene.pick
       && sc.plan !== p.scene.plan && !sc.plan.yet && !p.scene.plan.yet && sc.plan.from.id === p.scene.plan.from.id
       && sc.plan.to.id === p.scene.plan.to.id) {
@@ -413,22 +411,27 @@ export class Engine {
 
   // ---- 席順 -----------------------------------------------------------------
 
-  private seatStars(gals: number[]): void {
-    this.atlas.seat?.(gals).catch(() => undefined) // 読めなければ、仮の席のまま
+  /** 行き先の銀河の、席順と名の知れた星の名前。 */
+  private foresee(sc: State['scene']): void {
+    const gals = sc.kind === 'galaxy' ? [sc.gal] : sc.kind === 'article' ? [sc.article.galaxy]
+      : sc.kind === 'route' ? sc.plan.options.flatMap(o => o.stops.map(x => x.galaxy)) : []
+    this.atlas.seat?.(gals)
+    const near = sc.kind === 'route' ? stopsOf(sc).slice(Math.max(0, sc.at), sc.at + 2).map(x => x.galaxy) : gals
+    if (sc.kind !== 'route' || sc.at >= 0) for (const g of near) this.titles.top(g, this.atlas.galaxies[g].n, 1)
   }
 
-  /** 星を見分けられるほど近い銀河の、席順を読む。 */
+  /** 星を見分けられるほど近い銀河の、席順を読む(大きく見える順)。 */
   private seatNear(): void {
-    const near: number[] = []
+    const near: { i: number; px: number }[] = []
     this.atlas.galaxies.forEach((g, i) => {
       const p = this.project([g.x, g.y, g.z])
       if (p.depth <= -g.r) return
       const px = g.r * this.pxPer(Math.max(p.depth, g.r * 0.4))
       if (px < this.h * SEATED) return
       const out = p.depth > g.r ? px + 50 : Infinity
-      if (p.x > -out && p.x < this.w + out && p.y > -out && p.y < this.h + out) near.push(i)
+      if (p.x > -out && p.x < this.w + out && p.y > -out && p.y < this.h + out) near.push({ i, px })
     })
-    if (near.length) this.seatStars(near)
+    if (near.length) this.atlas.seatNear?.(near.sort((a, b) => b.px - a.px).map(x => x.i))
   }
 
   // ---- 毎フレーム -----------------------------------------------------------
@@ -716,12 +719,11 @@ export class Engine {
   }
 
   private starLabels(gal: number, px: number, out: Label[], dim: number): void {
-    const names = this.titles.get(gal)
-    if (!names) return
     const g = this.atlas.galaxies[gal]
-    // 近づくほど、名の知れていない記事まで名札を出す。
-    const count = Math.min(names.length, Math.round(10 + (px / this.h) ** 2 * 260), 1600)
-    for (let k = 0; k < count; k++) {
+    // 近づくほど、名の知れていない記事まで名札を出す(名前は、名の知れた順に少しずつ届く)。
+    const names = this.titles.top(gal, g.n, Math.min(1600, Math.round(10 + (px / this.h) ** 2 * 260)))
+    for (let k = 0; k < names.length; k++) {
+      if (names[k] === undefined) break
       if (DATE.test(names[k]) || !isSettled(this.atlas, g.start + k)) continue
       const p = this.project(starPosition(this.atlas, g.start + k, gal))
       if (p.depth <= 0 || p.x < 0 || p.x > this.w || p.y < 0 || p.y > this.h) continue
@@ -981,7 +983,7 @@ export class Engine {
       }
     }
     if (star >= 0) {
-      const title = this.titles.get(sg)?.[star - atlas.galaxies[sg].start] ?? null
+      const title = this.titles.one(sg, atlas.galaxies[sg].n, star - atlas.galaxies[sg].start)
       return { kind: 'star', id: star, gal: sg, title, x, y }
     }
     return galaxy >= 0 ? { kind: 'galaxy', gal: galaxy, x, y } : null

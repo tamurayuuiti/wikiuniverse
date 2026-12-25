@@ -213,6 +213,9 @@ def main():
     check_two(d, at)
     site.TWO_IN, site.TWO_OUT = 3, 5      # 小さな宇宙でも、2 歩先の表を持つ記事を作る
     site.TRIPS = 60
+    assert site._quotes(d, [], 1, print) == {}       # 本文のダンプが無ければ、付けずに進む
+    site._quotes = lambda dirs, trips, jobs, log: {
+        (a, b): [f"{a}から", str(b), "へ。", "節"] for t in trips for a, b in site._legs(t[0])}
     site.FIRST = 400                      # 席順が後から届く星も作る
     args = Namespace(base=BASE, jobs=2, force=False, piece=60, block=40)
     site.main(args)

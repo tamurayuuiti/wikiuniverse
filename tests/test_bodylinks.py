@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 
 from fixture import BASE, build_fixtures  # noqa: E402
+from wu.atlas import quotes  # noqa: E402
 
 XML = """<mediawiki xmlns="http://www.mediawiki.org/xml/export-0.11/" version="0.11">
   <page>
@@ -57,6 +58,30 @@ XML = """<mediawiki xmlns="http://www.mediawiki.org/xml/export-0.11/" version="0
 def split_pages(raw: bytes):
     """1 度に全部読んだときのページの列(分割読みの照合の相手)。"""
     return [(m.group(0), m.start()) for m in re.finditer(rb"<page>.*?</page>", raw, re.S)]
+
+
+def check_quotes():
+    """一文の切り出し: 地の文の優先、節、表示名、入れ子の表とテンプレート、長い文。"""
+    text = """[[ファイル:a.jpg|thumb|説明の[[湯]]]]
+{{Infobox|a={{b|[[湯]]}}}}前の文。麺は{{lang|zh|[[湯|お湯]]}}({{ふりがな}})で'''茹でる'''<ref>[[湯]]</ref>。次の文。
+{| class="x"
+| [[塩]]
+{|
+| [[塩]]
+|}
+|}
+== 種類 ==
+* [[塩]] - 白い
+=== [[味]]の[[話|こと]] ===
+; [[味噌]]
+「[[味噌]]」と[[塩]]。
+[[酢]]は{{閉じない
+"""
+    got = quotes.quotes(text, {"湯": 1, "塩": 2, "味噌": 3, "酢": 4})
+    assert got == {1: ["麺は", "お湯", "で茹でる。", ""], 2: ["「味噌」と", "塩", "。", "味のこと"],
+                   3: ["「", "味噌", "」と塩。", "味のこと"]}, got
+    b, w, a = quotes.sentence("あ" * 200 + quotes.OPEN + "語" + quotes.CLOSE + "い" * 200 + "。")
+    assert (len(b), w, len(a)) == (59, "語", 59) and quotes.sentence("印が無い") is None
 
 
 def main():
@@ -118,6 +143,13 @@ def main():
     assert c2["edges_kept"] == 5, c2
     E2 = np.fromfile(out_bin2, dtype=np.int32).reshape(-1, 2)
     assert (1000, 1006) not in sorted(map(tuple, E2.tolist()))
+
+    # --- つながりの一文: 転送を解いた行き先で探し、コメント・テンプレート・脚注の中は使わない
+    pairs = [(1000, k) for k in range(1001, 1009)] + [(1001, 1000), (1009, 1000)]
+    said = quotes.find([xml_path], dirs.parsed, pairs, 1)
+    assert set(said) == {(1000, 1001), (1000, 1002), (1000, 1008), (1001, 1000)}, said
+    assert said[1001, 1000] == ["相互リンク ", "記事_00", "", ""], said
+    check_quotes()
 
     # --- 分割読み: 短い bz2 をどこで切ってつないでも、担当の範囲がどうでも同じ結果になる
     raw = XML.encode("utf-8")

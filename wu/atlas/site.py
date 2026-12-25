@@ -17,7 +17,8 @@
 #   d/<版>/indeg.bin, cross.bin, hop.bin   表(全記事ぶんを一度に読む)
 #   d/<版>/picks.json    行き先の候補
 #   d/<版>/trips.<k>.bin 名の知れた 2 記事の間の航路を、すべての道まで解いたもの
-#                        (TRIP_PIECE 組ずつ。「おまかせの航路」がひとつずつ使う)
+#                        (TRIP_PIECE 組ずつ。「おまかせの航路」がひとつずつ使う)。最短の道には、
+#                        駅と駅の間の「なぜ繋がるのか」の一文(quotes.py)を付ける
 #   d/<版>/<棚>.idx, <棚>.<k>.bin                棚 = 行を小片にまとめたもの
 #     棚: rel 関連記事(点数・つながり・理由も。中身は kin.encode)
 #         name 記事名   pop 有名な順の検索用の名前
@@ -51,8 +52,9 @@ from pathlib import Path
 
 import numpy as np
 
+from ..dumpio import dump_files
 from ..paths import Dirs
-from . import naming, seats
+from . import naming, quotes, seats
 from .query import Atlas, _gather
 
 FORMAT = 5
@@ -415,7 +417,7 @@ def _solve_trip(ends):
     return _W["at"].routes(*ends)
 
 
-def _encode_trips(trips) -> bytes:
+def _encode_trips(trips, said) -> bytes:
     """駅になる記事の一覧と、航路ごとの道(形は viewer/src/data/site/library.ts の Trips)。"""
     known, stops = {}, []
 
@@ -426,19 +428,41 @@ def _encode_trips(trips) -> bytes:
         return known[s["id"]]
     body = [[[o["key"], [number(s) for s in o["stops"]],
               sum(1 << k for k, s in enumerate(o["stops"]) if s.get("mutual"))] for o in t] for t in trips]
+    for t, options in zip(trips, body):
+        options[0].append([said.get(leg, 0) for leg in _legs(t[0])])
     return deflate(json.dumps({"stops": stops, "trips": body}, ensure_ascii=False, separators=(",", ":")).encode())
 
 
-def _trips(root, out, jobs, count) -> int:
+def _legs(option) -> list[tuple[int, int]]:
+    ids = [s["id"] for s in option["stops"]]
+    return list(zip(ids, ids[1:]))
+
+
+def _quotes(dirs, trips, jobs, log) -> dict[tuple[int, int], list[str]]:
+    """最短の道の (駅, 次の駅) → 一文。"""
+    xml = [p for p in dump_files(dirs.dump, "articles") if os.path.exists(p)]
+    if not xml:
+        log("警告: 記事本文のダンプが無いため、つながりの一文は付けません(画面が Wikipedia から読みます)")
+        return {}
+    page = np.load(dirs.atlas / "index" / "page_id.npy", mmap_mode="r")
+    legs = {leg: (int(page[leg[0]]), int(page[leg[1]])) for t in trips for leg in _legs(t[0])}
+    got = quotes.find(xml, dirs.parsed, legs.values(), jobs, log)
+    log(f"つながりの一文 {sum(p in got for p in legs.values()):,} / {len(legs):,} 区間")
+    return {leg: got[p] for leg, p in legs.items() if p in got}
+
+
+def _trips(dirs, out, jobs, count, log) -> int:
     """名の知れた記事の組を無作為に選び、航路を解いて書く。まとまりの数を返す。"""
+    root = dirs.atlas
     ids = [b["id"] for b in Atlas(root).picks(PICKS, seed=1, known=True)]
     rng = np.random.default_rng(2)
     pairs = {tuple(rng.choice(ids, 2, replace=False).tolist()): None for _ in range(count if len(ids) > 1 else 0)}
     with ProcessPoolExecutor(jobs, initializer=_init_two, initargs=(root,)) as pool:
         found = [t for t in pool.map(_solve_trip, pairs, chunksize=8) if t]   # 道の無い組は除く
+    said = _quotes(dirs, found, jobs, log)
     pieces = [found[i:i + TRIP_PIECE] for i in range(0, len(found), TRIP_PIECE)]
     for k, trips in enumerate(pieces):
-        (out / f"trips.{k}.bin").write_bytes(_encode_trips(trips))
+        (out / f"trips.{k}.bin").write_bytes(_encode_trips(trips, said))
     return len(pieces)
 
 
@@ -496,7 +520,7 @@ def main(a) -> None:
         log("関連記事")
         shelves.append(_two(root, out, jobs))
         log("2 歩先の表")
-        trips = _trips(root, out, jobs, TRIPS)
+        trips = _trips(dirs, out, jobs, TRIPS, log)
         head.write_text(json.dumps({
             "format": FORMAT, "version": version, "generated_at": meta["generated_at"],
             "first": min(FIRST, meta["n_articles"]), "block": block, "trips": trips,

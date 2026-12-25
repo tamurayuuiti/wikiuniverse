@@ -63,8 +63,10 @@ export interface Atlas extends Universe {
    * 近づいた銀河の席順が届くまで、同じ銀河の空いた席に仮に置いてある。
    */
   settled?: (id: number) => boolean
-  /** 銀河の席順を読む(静的サイト版は、近くで見る銀河の分だけを後から読む)。 */
-  seat?: (gals: Iterable<number>) => Promise<void>
+  /** 行き先の銀河の席順を、すぐに読む(静的サイト版だけ)。前の場所の周りで残っていた分はやめる。 */
+  seat?: (gals: Iterable<number>) => void
+  /** 周りに見える銀河の席順を、渡した順に少しずつ読む(静的サイト版だけ)。呼び直すと入れ替わる。 */
+  seatNear?: (gals: Iterable<number>) => void
   /** 席順が届いた銀河を知らせる先を決める。 */
   onSeated?: (tell: (gal: number) => void) => void
 }

@@ -54,10 +54,13 @@ interface Kin {
 
 type Picks = [id: number, title: string, galaxy: number][]
 
-/** 解いてある航路のひとまとまり: 駅になる記事と、航路ごとの道(駅は記事の何番目か、mutual は後ろの駅から順の印)。 */
+/**
+ * 解いてある航路のひとまとまり: 駅になる記事と、航路ごとの道。path は記事の何番目か、mutual は駅ごとの印、
+ * quotes は最短の道だけに付く、区間ごとの一文(見つからなければ 0)。
+ */
 interface Trips {
   stops: [id: number, title: string, out: number][]
-  trips: [key: string, stops: number[], mutual: number][][]
+  trips: [key: string, path: number[], mutual: number, quotes?: (0 | [before: string, word: string, after: string, section: string])[]][][]
 }
 
 const has = (sorted: Int32Array, v: number): boolean => {
@@ -130,11 +133,12 @@ export class Library {
     return this.brief(id)
   }
 
-  async titles(galaxy: number): Promise<string[]> {
+  /** 銀河の中の番号(有名な順)が from 以上 to 未満の題名。 */
+  async titles(galaxy: number, from = 0, to = Infinity): Promise<{ from: number; names: string[] }> {
     const { start, n } = this.g.places[galaxy]
-    const ids = Array.from({ length: n }, (_, i) => start + i)
+    const ids = Array.from({ length: Math.max(0, Math.min(n, to) - from) }, (_, i) => start + from + i)
     const title = await this.names.titles(ids)
-    return ids.map(title)
+    return { from, names: ids.map(title) }
   }
 
   async search(q: string, limit: number, live: () => void = () => {}, early: (h: SearchHit[]) => void = () => {}): Promise<SearchHit[]> {
@@ -175,12 +179,14 @@ export class Library {
   private readTrips(): Promise<Option[][]> {
     const work = this.read(`trips.${Math.floor(Math.random() * this.pieces)}.bin`).then(inflate).then(b => {
       const { stops, trips } = JSON.parse(new TextDecoder().decode(b)) as Trips
-      return trips.map(options => options.map(([key, path, mutual]): Option => ({
+      return trips.map(options => options.map(([key, path, mutual, quotes]): Option => ({
         key,
         stops: path.map((i, k) => {
           const [id, title, out] = stops[i]
           const stop: Stop = { id, title, galaxy: this.g.galaxy[id], out }
           if (k) stop.mutual = ((mutual >> k) & 1) === 1
+          const q = k && quotes?.[k - 1]
+          if (q) stop.quote = { before: q[0], word: q[1], after: q[2], section: q[3] }
           return stop
         }),
       })))

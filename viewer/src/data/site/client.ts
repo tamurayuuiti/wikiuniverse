@@ -22,6 +22,8 @@ import type { Answer, Ask, Method } from './worker.ts'
 
 /** 間がこのバイト数までの銀河の席順は、間も含めて 1 回で読む。 */
 const SEAT_GAP = 2000
+/** 近くの銀河の席順を、1 度に読む数。 */
+const SEAT_BATCH = 12
 const RETRY_MS = 10_000
 
 let worker: Worker | null = null
@@ -140,9 +142,12 @@ export class Hall {
 }
 
 /** 近くで見る銀河の、席順を読む係。 */
-function usher(read: Read, hall: Hall, tell: (gal: number) => void) {
+function usher(read: Read, hall: Hall, tell: (gal: number) => void): Required<Pick<Atlas, 'seat' | 'seatNear'>> {
   const { at } = hall
   const known = new Map<number, Promise<void>>()
+  /** まだ頼んでいない、近くの銀河(近い順)。 */
+  let line: number[] = []
+  let busy = false
   const fetchRun = (run: number[]): void => {
     const from = at[run[0]]
     const work = read('seat.bin', from, at[run[run.length - 1] + 1]).then(b => {
@@ -155,11 +160,11 @@ function usher(read: Read, hall: Hall, tell: (gal: number) => void) {
     // 読めなくても仮の席で使える。間をおいて、次に要るときにやり直す。
     work.catch(() => setTimeout(() => run.forEach(i => known.delete(i)), RETRY_MS))
   }
-  return async (gals: Iterable<number>): Promise<void> => {
-    const want = [...new Set(gals)].sort((a, b) => a - b).filter(i => at[i + 1] > at[i])
+  const fresh = (gals: Iterable<number>): number[] => [...new Set(gals)].filter(i => at[i + 1] > at[i] && !known.has(i))
+  const fetchAll = (gals: number[]): Promise<unknown> => {
+    const want = fresh(gals).sort((a, b) => a - b)
     let run: number[] = []
     for (const i of want) {
-      if (known.has(i)) continue
       if (run.length && at[i] - at[run[run.length - 1] + 1] > SEAT_GAP) {
         fetchRun(run)
         run = []
@@ -167,7 +172,23 @@ function usher(read: Read, hall: Hall, tell: (gal: number) => void) {
       run.push(i)
     }
     if (run.length) fetchRun(run)
-    await Promise.all(want.map(i => known.get(i)))
+    return Promise.allSettled(want.map(i => known.get(i)))
+  }
+  const pump = async (): Promise<void> => {
+    if (busy) return
+    busy = true
+    while ((line = fresh(line)).length) await fetchAll(line.splice(0, SEAT_BATCH))
+    busy = false
+  }
+  return {
+    seat: gals => {
+      line = []
+      void fetchAll([...gals])
+    },
+    seatNear: gals => {
+      line = [...gals]
+      void pump()
+    },
   }
 }
 
@@ -212,7 +233,7 @@ export async function loadSite(onProgress: (p: number) => void): Promise<Atlas> 
   return {
     ...u, meta: { ...u.meta, dump_date: head.dump_date }, local: hall.local, mag, order,
     settled: id => hall.settled(id),
-    seat: usher(reader(base, true), hall, gal => seated(gal)),
+    ...usher(reader(base, true), hall, gal => seated(gal)),
     onSeated: f => {
       seated = f
     },
@@ -236,7 +257,7 @@ export const siteApi: Api = {
   search: (q, signal, early) => ask('search', [q, 8], signal, early),
   article: (id, signal) => ask('article', [id], signal),
   lookup: title => ask('lookup', [title]),
-  titles: galaxy => ask('titles', [galaxy]),
+  titles: (galaxy, from, to) => ask('titles', [galaxy, from, to]),
   brief: id => ask('brief', [id]),
   picks: n => ask('picks', [n]),
   trip: () => ask('trip', []),

@@ -91,7 +91,10 @@ await each('別名', answers.lookup, async ([q, want]) => {
   const got = await lib.lookup(q).then(b => b.id, () => null)
   assert.equal(got, want, q)
 })
-await each('銀河の題名', answers.titles, async ([g, want]) => assert.deepEqual(await lib.titles(g), want))
+await each('銀河の題名', answers.titles, async ([g, want]) => {
+  assert.deepEqual(await lib.titles(g), { from: 0, names: want })
+  assert.deepEqual(await lib.titles(g, 3, 7), { from: 3, names: want.slice(3, 7) })
+})
 
 const place = r => JSON.stringify([r.id, r.title, r.galaxy, r.link, r.shared])
 await each('関連記事', answers.article, async want => {
@@ -174,7 +177,10 @@ await each('解いてある航路', trips, async options => {
   for (const o of options) {
     assert.deepEqual([o.stops[0].id, o.stops.at(-1).id], [a, b])
     const stops = await lib.stops(ids(o))
-    assert.deepEqual(stops.map(s => ({ ...s, links: undefined })), o.stops.map(s => ({ ...s, links: undefined })))
+    assert.deepEqual(stops.map(s => ({ ...s, links: undefined, quote: undefined })), o.stops.map(s => ({ ...s, links: undefined, quote: undefined })))
+    // 一文は最短の道だけ、2 番目の駅から付く(中身は test_site.py の作り物)。
+    o.stops.forEach((s, k) => assert.deepEqual(s.quote, o === first && k > 0
+      ? { before: `${o.stops[k - 1].id}から`, word: String(s.id), after: 'へ。', section: '節' } : undefined))
   }
 })
 assert.ok(trips.some(o => o.length > 1), '道が 2 つ以上ある、解いてある航路が 1 件も無い')

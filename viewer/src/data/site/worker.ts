@@ -38,7 +38,7 @@ function run(lib: Library, id: number, method: Method, args: unknown[]): Promise
     case 'search': return lib.search(a as string, b as number, live, h => active.has(id) && post({ id, part: h }))
     case 'article': return lib.article(a as number, live)
     case 'lookup': return lib.lookup(a as string)
-    case 'titles': return lib.titles(a as number)
+    case 'titles': return lib.titles(a as number, b as number, c as number)
     case 'brief': return lib.brief(a as number)
     case 'picks': return lib.picks(a as number)
     case 'trip': return lib.trip()

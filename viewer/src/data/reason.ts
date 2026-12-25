@@ -4,7 +4,8 @@
 // 注意:
 // - 本文は Wikipedia の現在の版を読む。航路は取得済みのダンプから引くため、その後に
 //   書き換えられた文は見つからない(null を返し、画面でそう伝える)。
-// - 本文は大きい(長い記事で数 MB)。同時に読むのは 2 件までにする。
+// - 本文は大きい(長い記事で数 MB)。同時に読むのは 2 件までにし、待つ人がいなくなったら
+//   途中でもやめる。
 // - sentenceAt は DOM に依存しない(単体テストの対象)。
 
 export interface Reason {
@@ -45,10 +46,11 @@ const plain = (t: string): string => t.replace(/_/g, ' ')
 let running = 0
 const waiting: (() => void)[] = []
 
-async function turn<T>(work: () => Promise<T>): Promise<T> {
+async function turn<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
   if (running >= 2) await new Promise<void>(go => waiting.push(go))
   running++
   try {
+    signal.throwIfAborted()
     return await work()
   } finally {
     running--
@@ -56,19 +58,19 @@ async function turn<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
-async function readPage(title: string): Promise<Document> {
-  const res = await fetch(`${BASE}/api/rest_v1/page/html/${encodeURIComponent(title.replace(/ /g, '_'))}`)
+async function readPage(title: string, signal: AbortSignal): Promise<Document> {
+  const res = await fetch(`${BASE}/api/rest_v1/page/html/${encodeURIComponent(title.replace(/ /g, '_'))}`, { signal })
   if (!res.ok) throw new Error(String(res.status))
   return new DOMParser().parseFromString(await res.text(), 'text/html')
 }
 
 /** この記事へ転送される別名(本文のリンクは別名で書かれていることが多い)。 */
-async function readAliases(title: string): Promise<string[]> {
+async function readAliases(title: string, signal: AbortSignal): Promise<string[]> {
   const q = new URLSearchParams({
     action: 'query', titles: title, redirects: '1', prop: 'redirects', rdlimit: '500', rdprop: 'title',
     format: 'json', formatversion: '2', origin: '*',
   })
-  const res = await fetch(`${BASE}/w/api.php?${q}`)
+  const res = await fetch(`${BASE}/w/api.php?${q}`, { signal })
   if (!res.ok) throw new Error(String(res.status))
   const j = (await res.json()) as { query?: { pages?: { title: string; redirects?: { title: string }[] }[] } }
   const page = j.query?.pages?.[0]
@@ -104,20 +106,42 @@ function find(doc: Document, names: Set<string>): Reason | null {
   return null
 }
 
-const cache = new Map<string, Promise<Reason | null>>()
+interface Job {
+  answer: Promise<Reason | null>
+  stop: AbortController
+  /** 答えを待っている数(読み終えたら Infinity)。 */
+  waiting: number
+}
 
-/** from の本文で to に触れている一文。見つからなければ null、読めなければ例外。 */
-export function fetchReason(from: string, to: string): Promise<Reason | null> {
+const cache = new Map<string, Job>()
+
+/**
+ * from の本文で to に触れている一文。見つからなければ null、読めなければ例外。
+ * signal で待つのをやめ、誰も待たなくなったら読むのもやめる。
+ */
+export function fetchReason(from: string, to: string, signal: AbortSignal): Promise<Reason | null> {
   const key = `${from}\n${to}`
-  let p = cache.get(key)
-  if (!p) {
-    p = turn(async () => {
-      const doc = await readPage(from)
-      return find(doc, new Set([to])) ?? find(doc, new Set(await readAliases(to)))
+  const start = (): Job => {
+    const stop = new AbortController()
+    const answer = turn(stop.signal, async () => {
+      const doc = await readPage(from, stop.signal)
+      return find(doc, new Set([to])) ?? find(doc, new Set(await readAliases(to, stop.signal)))
     })
-    cache.set(key, p)
-    p.catch(() => cache.delete(key)) // 通信の失敗は、次に開いたときにやり直す
+    const made = { answer, stop, waiting: 0 }
+    cache.set(key, made)
+    answer.then(() => (made.waiting = Infinity), () => drop(made)) // 通信の失敗は、次に開いたときにやり直す
     if (cache.size > 300) cache.delete(cache.keys().next().value as string)
+    return made
   }
-  return p
+  const drop = (j: Job): void => {
+    if (cache.get(key) === j) cache.delete(key)
+  }
+  const job = cache.get(key) ?? start()
+  job.waiting++
+  signal.addEventListener('abort', () => {
+    if (--job.waiting > 0) return
+    drop(job)
+    job.stop.abort()
+  }, { once: true })
+  return job.answer
 }
