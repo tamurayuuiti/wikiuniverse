@@ -3,11 +3,12 @@
 
 import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
-import { COARSE, UNPLACED, byBrightness } from '../src/data/atlas.ts'
+import { byBrightness } from '../src/data/atlas.ts'
 import { Varints, compareBytes, encode, hash64 } from '../src/data/site/codec.ts'
-import { magnitudes, placeStars, refineStars } from '../src/data/site/client.ts'
+import { Hall, magnitudes } from '../src/data/site/client.ts'
 import { normalize } from '../src/data/site/names.ts'
 import { reader } from '../src/data/site/net.ts'
+import { Seats, seatBits } from '../src/data/site/seats.ts'
 
 const original = globalThis.fetch
 afterEach(() => {
@@ -48,17 +49,28 @@ test('星の明るさ: 出版側の式と同じ値になる', () => {
   assert.deepEqual([...magnitudes(indeg)], [...indeg].map(d => Math.round((255 * Math.log2(1 + d)) / top)))
 })
 
-test('星の位置: 明るい順に届いた分だけが置かれ、残りは未着のまま', () => {
-  const order = byBrightness(Uint8Array.from([10, 200, 50]))
-  assert.deepEqual([...order], [1, 2, 0])
-  const local = new Int16Array(9).fill(UNPLACED)
-  // 2 個分: (-32767, 0, 1) と (258, -1, 32767) の上位バイトを x,x,y,y,z,z の順で
-  placeStars(local, order, 0, Uint8Array.from([0x80, 1, 0, 0xff, 0, 0x7f]))
-  assert.deepEqual([...local], [UNPLACED, UNPLACED, UNPLACED, -32640, 128, 128, 384, -128, 32640])
-  for (const [i, x] of [-32767, 0, 1, 258, -1, 32767].entries()) assert.ok(Math.abs(local[3 + i] - x) <= COARSE * 32767)
-  // 下位バイトが届くと、元の位置に一致する
-  refineStars(local, 1, Uint8Array.from([1, 0, 1, 2, 0xff, 0xff]))
-  assert.deepEqual([...local.slice(3)], [-32767, 0, 1, 258, -1, 32767])
+test('席の番号: 桁をまたいで詰めた値を読む', () => {
+  // 3 桁の 5, 1 と 10 桁の 777 を、下位の桁から
+  const v = 5 | (1 << 3) | (777 << 6)
+  const s = new Seats(Uint8Array.from([v & 255, v >> 8]))
+  assert.deepEqual([s.next(3), s.next(3), s.next(10)], [5, 1, 777])
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 1024, 1025].map(seatBits), [0, 0, 1, 2, 2, 3, 10, 11])
+})
+
+test('星の席: 明るい星は初めから自分の席に、ほかは空いた席に仮に座り、席順が届くと移る', () => {
+  const galaxies = [{ start: 0, n: 1, kind: 'dust' }, { start: 1, n: 4, kind: 'galaxy' }]
+  const order = byBrightness(Uint8Array.from([50, 200, 90, 10, 5]))
+  // 明るい 3 個(1, 2, 0 番)の席: 銀河 1 の 2 番、銀河 1 の 0 番、1 個だけの銀河(0 桁)
+  const hall = new Hall(galaxies, new Uint8Array(0), order.subarray(0, 3), Uint8Array.from([0b0010]), 5)
+  const at = (id: number) => [...hall.local.subarray(id * 3, id * 3 + 3)].join()
+  assert.deepEqual([0, 1, 2, 3, 4].map(id => hall.settled(id)), [true, true, true, false, false])
+  assert.equal(at(0), '0,0,0')
+  const [seat2, seat0, seat1, seat3] = [1, 2, 3, 4].map(at)
+  assert.equal(new Set([seat0, seat1, seat2, seat3]).size, 4)
+  assert.deepEqual([...hall.at], [0, 0, 1])
+  hall.arrive(1, Uint8Array.from([0b01_11_00_10])) // 席 2, 0, 3, 1
+  assert.deepEqual([1, 2, 3, 4].map(at), [seat2, seat0, seat3, seat1])
+  assert.ok(hall.settled(4))
 })
 
 test('通信: 要る範囲だけを読む', async () => {

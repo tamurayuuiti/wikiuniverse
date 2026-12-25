@@ -3,7 +3,7 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { UNPLACED, byBrightness, decodeStars, galaxyOf, starPosition } from '../src/data/atlas.ts'
+import { byBrightness, decodeStars, galaxyOf, starPosition } from '../src/data/atlas.ts'
 import { Camera } from '../src/space/camera.ts'
 import { rgb, sway } from '../src/space/color.ts'
 import { arrange } from '../src/space/constellation.ts'
@@ -42,8 +42,6 @@ test('星番号 → 銀河と位置(空の銀河を挟んでも正しい)', () =
   const local = new Int16Array(15)
   local.set([32767, 0, -32767], 6)
   assert.deepEqual(starPosition({ galaxies, local }, 2), [12, 20, 28])
-  local.fill(UNPLACED, 9)
-  assert.deepEqual(starPosition({ galaxies, local }, 3), [10, 20, 30]) // 届く前は銀河の中心
 })
 
 test('明るい順の並べ替え', () => {

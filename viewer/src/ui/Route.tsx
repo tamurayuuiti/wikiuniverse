@@ -97,7 +97,7 @@ export function RouteCard({ atlas, scene }: { atlas: Atlas; scene: RouteScene })
   const stops = stopsOf(scene)
   const here = at >= 0 ? stops[at] : null
   const end = at === stops.length - 1
-  const nearable = api.near !== undefined && !plan.options.some(o => o.key === 'near')
+  const nearable = api.near !== undefined && !plan.full && !plan.options.some(o => o.key === 'near')
   const seekable = plan.others === 'unasked' || nearable
   const row = useRef<HTMLLIElement>(null)
   useEffect(() => {

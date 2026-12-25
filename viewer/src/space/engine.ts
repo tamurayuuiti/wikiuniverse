@@ -18,7 +18,7 @@
 
 import type { Article, Brief, Related, Stop } from '@/data/api'
 import type { Atlas, Vec3 } from '@/data/atlas'
-import { COARSE, fieldOf, galaxyOf, isPlaced, starPosition } from '@/data/atlas'
+import { fieldOf, galaxyOf, isSettled, starPosition } from '@/data/atlas'
 import { stopsOf, useStore } from '@/state/store'
 import type { ArticleScene, Hover, RouteScene, State } from '@/state/store'
 import { choose, deselect, openGalaxy, stepBack, visitStop } from '@/state/voyage'
@@ -42,8 +42,8 @@ const HOME: View = { target: [-95, 0, 0], dist: 1950, yaw: -1.25, pitch: 0.95 }
 const INK = '#eef2ff'
 /** 自動の旅で各駅にとどまる時間(字幕を読み終えられる長さ)。 */
 const STAY_SECS = 5.5
-/** 星の位置のずれがこの大きさ(画面の px)になる前に、細かい位置を読む。 */
-const BLUR = 0.75
+/** 半径が画面の高さのこの割合になった銀河の席順を読む(記事の名札が出る大きさの少し手前)。 */
+const SEATED = 0.14
 /** 静止中に描き直す間隔(ms)。瞬きの明るさの変化が、1 回で 2 段階(8bit)ほどに収まる。 */
 const REST = 125
 /** 「動きを減らす」設定で静止している間に、画面の道具の位置を見直す間隔(ms)。星は描かない。 */
@@ -131,7 +131,7 @@ export class Engine {
   /** 指しているものを調べ直す必要があるか。 */
   private aim = false
   private pickDue = 0
-  private fineDue = 0
+  private seatDue = 0
   private clicked = -Infinity
   private slow = 0
   private quality = 0
@@ -151,13 +151,8 @@ export class Engine {
     this.stars = new Stars(this.gl, atlas)
     this.glow = new Glow(this.gl)
     this.links = new Links(this.gl)
-    atlas.onPlaced?.(shown => {
-      this.stars.setShown(shown)
-      this.reseat()
-      this.wake()
-    })
-    atlas.onRefined?.(gal => {
-      this.stars.refined(gal)
+    atlas.onSeated?.(gal => {
+      this.stars.moved(gal)
       this.reseat()
       this.wake()
     })
@@ -202,12 +197,16 @@ export class Engine {
     this.stale = true
     this.applyWeights()
     const sc = s.scene
-    // 着いたときには細かい位置で見えるよう、飛び立つ前に読み始める。
-    if (sc.kind === 'galaxy') this.refine([sc.gal])
-    else if (sc.kind === 'article') this.refine([sc.article.galaxy])
-    else if (sc.kind === 'route') this.refine(sc.plan.options.flatMap(o => o.stops.map(x => x.galaxy)))
+    // 着いたときには星が席に着いているよう、飛び立つ前に読み始める。
+    if (sc.kind === 'galaxy') this.seatStars([sc.gal])
+    else if (sc.kind === 'article') this.seatStars([sc.article.galaxy])
+    else if (sc.kind === 'route') this.seatStars(sc.plan.options.flatMap(o => o.stops.map(x => x.galaxy)))
     if (sc.kind === 'route' && p.scene.kind === 'route' && sc.at === p.scene.at && sc.pick === p.scene.pick
-      && sc.plan !== p.scene.plan && sc.plan.options[0] === p.scene.plan.options[0]) {
+      && sc.plan !== p.scene.plan && !sc.plan.yet && !p.scene.plan.yet && sc.plan.from.id === p.scene.plan.from.id
+      && sc.plan.to.id === p.scene.plan.to.id) {
+      // 旅の途中で、駅から出ているリンクが届いた。
+      const here = stopsOf(sc)[sc.at]
+      if (here?.links && this.linkOf?.id === here.id && !this.linkOf.links) this.setLinks(here)
       // 同じ航路に、別の道が見つかって加わった。旅の途中なら眺めは変えない。
       if (sc.at < 0 && sc.plan.options.length > p.scene.plan.options.length) this.fly(this.wholeRoute(sc))
       return
@@ -292,7 +291,7 @@ export class Engine {
     if (sky.born === Infinity) sky.born = this.time
   }
 
-  /** 星の位置が届いたか細かくなったので、それまでの位置で決めた行き先と線を直す。 */
+  /** 星が席に着いたので、仮の席で決めた行き先と線を直す。 */
   private reseat(): void {
     const { atlas, seat, sky } = this
     this.placeLinks()
@@ -314,7 +313,7 @@ export class Engine {
   }
 
   private unplaced(sc: RouteScene): boolean {
-    return sc.plan.options.some(o => o.stops.some(x => !isPlaced(this.atlas, x.id)))
+    return sc.plan.options.some(o => o.stops.some(x => !isSettled(this.atlas, x.id)))
   }
 
   private enterRoute(sc: RouteScene, prev: RouteScene | null): void {
@@ -386,8 +385,9 @@ export class Engine {
   private showLinks(): void {
     const { atlas, linkOf } = this
     if (!linkOf) return
-    const tints = new Float32Array(linkOf.links.length * 6)
-    linkOf.links.forEach((id, i) => {
+    const links = linkOf.links ?? []
+    const tints = new Float32Array(links.length * 6)
+    links.forEach((id, i) => {
       const [r, g, b] = rgb(fieldOf(atlas, galaxyOf(atlas.galaxies, id)).color)
       tints.set([r * 0.5, g * 0.5, b * 0.5, r, g, b], i * 6)
     })
@@ -401,33 +401,34 @@ export class Engine {
 
   /** リンクの両端の、いま分かっている星の位置。 */
   private linkEnds(of: Article | Stop): Float32Array<ArrayBuffer> {
-    const ends = new Float32Array(of.links.length * 6)
+    const links = of.links ?? []
+    const ends = new Float32Array(links.length * 6)
     const from = starPosition(this.atlas, of.id, of.galaxy)
-    of.links.forEach((id, i) => {
+    links.forEach((id, i) => {
       ends.set(from, i * 6)
       ends.set(starPosition(this.atlas, id), i * 6 + 3)
     })
     return ends
   }
 
-  // ---- 細かい位置 -----------------------------------------------------------
+  // ---- 席順 -----------------------------------------------------------------
 
-  private refine(gals: number[]): void {
-    this.atlas.refine?.(gals).catch(() => undefined) // 読めなければ、およその位置のまま
+  private seatStars(gals: number[]): void {
+    this.atlas.seat?.(gals).catch(() => undefined) // 読めなければ、仮の席のまま
   }
 
-  /** およその位置では画面上のずれが見えうるほど近い銀河を、細かくする。 */
-  private refineNear(): void {
+  /** 星を見分けられるほど近い銀河の、席順を読む。 */
+  private seatNear(): void {
     const near: number[] = []
     this.atlas.galaxies.forEach((g, i) => {
       const p = this.project([g.x, g.y, g.z])
       if (p.depth <= -g.r) return
-      const px = this.pxPer(Math.max(p.depth - g.r, 0.2)) // 銀河のいちばん手前で
-      if (g.r * COARSE * px * this.dpr < BLUR) return
-      const out = p.depth > g.r ? g.r * px + 50 : Infinity
+      const px = g.r * this.pxPer(Math.max(p.depth, g.r * 0.4))
+      if (px < this.h * SEATED) return
+      const out = p.depth > g.r ? px + 50 : Infinity
       if (p.x > -out && p.x < this.w + out && p.y > -out && p.y < this.h + out) near.push(i)
     })
-    if (near.length) this.refine(near)
+    if (near.length) this.seatStars(near)
   }
 
   // ---- 毎フレーム -----------------------------------------------------------
@@ -578,9 +579,9 @@ export class Engine {
     }
     if (this.steady || ink || this.ink || this.flowing()) this.drawOverlay(s, dt)
     // 飛行中に通り過ぎるだけの銀河は読まない(横移動を終え、寄り始めたら読む)。
-    if (this.atlas.refine && now > this.fineDue && this.rig.progress >= 1) {
-      this.fineDue = now + (moved ? 200 : 2000) // 静止中も、読めなかった分を頼み直すために見直す
-      this.refineNear()
+    if (this.atlas.seat && now > this.seatDue && this.rig.progress >= 1) {
+      this.seatDue = now + (moved ? 200 : 2000) // 静止中も、読めなかった分を頼み直すために見直す
+      this.seatNear()
     }
     if (moved || ink) this.aim = true
     if (this.aim && this.pointer && !this.rig.flying && now > this.pickDue) {
@@ -721,7 +722,7 @@ export class Engine {
     // 近づくほど、名の知れていない記事まで名札を出す。
     const count = Math.min(names.length, Math.round(10 + (px / this.h) ** 2 * 260), 1600)
     for (let k = 0; k < count; k++) {
-      if (DATE.test(names[k]) || !isPlaced(this.atlas, g.start + k)) continue
+      if (DATE.test(names[k]) || !isSettled(this.atlas, g.start + k)) continue
       const p = this.project(starPosition(this.atlas, g.start + k, gal))
       if (p.depth <= 0 || p.x < 0 || p.x > this.w || p.y < 0 || p.y > this.h) continue
       const near = this.pxPer(p.depth)
@@ -969,7 +970,7 @@ export class Engine {
     for (const { i } of near.slice(0, 6)) {
       const g = atlas.galaxies[i]
       for (let k = 0; k < g.n; k++) {
-        if (!isPlaced(atlas, g.start + k)) continue
+        if (!isSettled(atlas, g.start + k)) break // 有名な順に座るので、この先も仮の席
         const p = this.project(starPosition(atlas, g.start + k, i))
         if (p.depth <= 0) continue
         const d = Math.hypot(p.x - x, p.y - y)

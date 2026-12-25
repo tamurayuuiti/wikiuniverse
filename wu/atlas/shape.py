@@ -45,6 +45,22 @@ def _frame(P: np.ndarray, gid: int) -> np.ndarray:
     return np.stack([e1, np.cross(nrm, e1), nrm])
 
 
+def swirl(gid: int) -> tuple[int, float]:
+    """渦巻の (腕の本数, 巻きの強さと向き)。"""
+    wind = (2.3 + 1.3 * _hash01(gid, 2)) * (1 if _hash01(gid, 5) < 0.5 else -1)
+    return (2 if _hash01(gid, 1) < 0.72 else 3), wind
+
+
+def grip(rd: np.ndarray) -> np.ndarray:
+    """角度を腕の稜線へ寄せる強さ(1 未満なので、寄せても並び順は変わらない)。"""
+    return 0.80 * np.clip((rd - 0.08) / 0.25, 0.0, 1.0)
+
+
+def thickness(rd: np.ndarray) -> np.ndarray:
+    """円盤の厚み: 中心は膨らみ(バルジ)、外は薄い。"""
+    return 0.035 + 0.20 * np.exp(-((rd / 0.17) ** 2))
+
+
 def _quantile(v: np.ndarray) -> np.ndarray:
     q = np.empty(len(v))
     q[np.argsort(v, kind="stable")] = (np.arange(len(v)) + 0.5) / len(v)
@@ -75,16 +91,11 @@ def shape(P: np.ndarray, gid: int, diffuse: bool = False) -> np.ndarray:
     # 中心ほど濃く、外へなだらかに薄れる円盤(面密度は指数円盤に近い)。
     rd = 0.03 + 0.92 * _quantile(rho) ** 0.72
     th = np.arctan2(L[:, 1], L[:, 0])
-    arms = 2 if _hash01(gid, 1) < 0.72 else 3
-    # 角度を腕の稜線へ寄せる。微分が常に正なので並び順は変わらない。
-    grip = 0.80 * np.clip((rd - 0.08) / 0.25, 0.0, 1.0)
-    th = th - grip / arms * np.sin(arms * th)
-    wind = (2.3 + 1.3 * _hash01(gid, 2)) * (1 if _hash01(gid, 5) < 0.5 else -1)
+    arms, wind = swirl(gid)
+    th = th - grip(rd) / arms * np.sin(arms * th)
     th = th + wind * np.log(rd + 0.12)
-    # 厚み: 中心は膨らみ(バルジ)、外は薄い円盤。
     h = (2 * _quantile(L[:, 2]) - 1)
-    thick = 0.035 + 0.20 * np.exp(-((rd / 0.17) ** 2))
-    Q = np.stack([rd * np.cos(th), rd * np.sin(th), h * thick], axis=1)
+    Q = np.stack([rd * np.cos(th), rd * np.sin(th), h * thickness(rd)], axis=1)
     m = np.linalg.norm(Q, axis=1)
     Q /= np.maximum(m, 1.0)[:, None]
     return Q @ B

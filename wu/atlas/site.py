@@ -9,11 +9,15 @@
 # 形式(整数は可変長 varint か little-endian。圧縮は raw deflate):
 #   site.json            形式の版・データの版・元のダンプの日付・各ファイルの大きさ
 #   d/<版>/universe.json 台帳(公開面と同じもの)
-#   d/<版>/pos.<k>.bin   星の位置の上位バイト。明るい順に区切り、先頭だけで宇宙が見える
-#   d/<版>/fine.bin      星の位置の下位バイト(圧縮なし、記事番号順に 3 バイトずつ)。
-#                        近づいた銀河の分だけを読む
+#   d/<版>/forms.bin     銀河ごとの形(向きと濃淡の表)。星の並ぶ「席」の位置は、画面側が
+#                        これと番号から計算する(seats.py)
+#   d/<版>/first.bin     明るい順に FIRST 個の星の、席の番号
+#   d/<版>/seat.bin      全記事の席の番号(圧縮なし)。銀河ごとに、記事数で決まる桁数で詰め、
+#                        バイトの境目から始める。近づいた銀河の分だけを読む
 #   d/<版>/indeg.bin, cross.bin, hop.bin   表(全記事ぶんを一度に読む)
 #   d/<版>/picks.json    行き先の候補
+#   d/<版>/trips.<k>.bin 名の知れた 2 記事の間の航路を、すべての道まで解いたもの
+#                        (TRIP_PIECE 組ずつ。「おまかせの航路」がひとつずつ使う)
 #   d/<版>/<棚>.idx, <棚>.<k>.bin                棚 = 行を小片にまとめたもの
 #     棚: rel 関連記事(点数・つながり・理由も。中身は kin.encode)
 #         name 記事名   pop 有名な順の検索用の名前
@@ -48,10 +52,10 @@ from pathlib import Path
 import numpy as np
 
 from ..paths import Dirs
-from . import naming
+from . import naming, seats
 from .query import Atlas, _gather
 
-FORMAT = 4
+FORMAT = 5
 FILE_MAX = 8_000_000
 PIECE = 2900          # 小片の、圧縮前のおおよその大きさ
 BLOCK = 512           # リンクのブロックの大きさ(先頭の 2 バイトを含む)
@@ -61,11 +65,12 @@ POP_PIECE = 30_000    # pop は端から順に読むので大きめにする
 SITE_MAX = 1_000_000_000   # GitHub Pages の上限
 TOP = 9               # abc の小片ごとに覚える上位の数(検索の表示 8 件 + 1)
 PICKS = 2048
+TRIPS = 4096          # 解いておく航路の数(解くのは 1 組 0.2 秒ほど)
+TRIP_PIECE = 16
 ALIAS_BITS = 12
 TWO_IN, TWO_OUT = 900, 100   # 2 歩先の表を持つ記事の、被リンク数とリンク数の下限
 TWO_STEP, TWO_LEVELS = 3, 4    # 重みの刻みと段階の数(粗くても、読む量はほとんど増えない)
-POS_CUTS = (65_536, 262_144)   # 以降は POS_STEP 個ずつ
-POS_STEP = 262_144
+FIRST = 65_536        # 席を最初に読む星の数(明るい順)
 DIST = Path(__file__).resolve().parents[2] / "viewer" / "dist-site"
 
 
@@ -321,23 +326,22 @@ def _tables(root, out):
         hop.append(varints([len(g)]) + varints(np.diff(g, prepend=0)) + varints(r[g]))
     (out / "hop.bin").write_bytes(deflate(b"".join(hop)))
 
-    raw = np.memmap(Path(root) / "stars.bin", np.uint8, "r")
-    pos = np.asarray(raw[8:8 + 6 * at.n]).reshape(at.n, 3, 2)
-    mag = np.asarray(raw[8 + 6 * at.n:]).astype(np.int16)
-    order = np.argsort(-mag, kind="stable")      # viewer の byBrightness と同じ順
-    cuts = [0, *(c for c in POS_CUTS if c < at.n)]
-    while cuts[-1] < at.n:
-        cuts.append(min(at.n, cuts[-1] + POS_STEP))
-    for k, (i, j) in enumerate(zip(cuts, cuts[1:])):
-        (out / f"pos.{k}.bin").write_bytes(deflate(pos[order[i:j], :, 1].T.tobytes()))
-    (out / "fine.bin").write_bytes(pos[:, :, 0].tobytes())
+    index = Path(root) / "index"
+    (out / "forms.bin").write_bytes(deflate((index / "forms.bin").read_bytes()))
+    seat = np.load(index / "seat.npy")
+    ends = np.append(np.flatnonzero(np.diff(at.galaxy)) + 1, at.n)
+    size = np.diff(ends, prepend=0)
+    width = np.repeat([seats.seat_bits(int(m)) for m in size], size)
+    mag = np.fromfile(Path(root) / "stars.bin", np.uint8)[8 + 6 * at.n:].astype(np.int16)
+    first = np.argsort(-mag, kind="stable")[:FIRST]      # viewer の byBrightness と同じ順
+    (out / "first.bin").write_bytes(seats.pack(seat[first], width[first]))
+    with open(out / "seat.bin", "wb") as f:
+        for s, e in zip(ends - size, ends):
+            f.write(seats.pack(seat[s:e], width[s:e]))
 
-    picks = {key: [[b["id"], b["title"], b["galaxy"]]
-                   for b in at.picks(PICKS, seed=1, known=known)]
-             for key, known in (("any", False), ("known", True))}
+    picks = [[b["id"], b["title"], b["galaxy"]] for b in at.picks(PICKS, seed=1)]
     with open(out / "picks.json", "w", encoding="utf-8") as f:
         json.dump(picks, f, ensure_ascii=False, separators=(",", ":"))
-    return cuts
 
 
 # ---- 関連記事 ---------------------------------------------------------------
@@ -405,6 +409,39 @@ def _two(root, out, jobs):
     return shelf.done()
 
 
+# ---- おまかせの航路 ---------------------------------------------------------
+
+def _solve_trip(ends):
+    return _W["at"].routes(*ends)
+
+
+def _encode_trips(trips) -> bytes:
+    """駅になる記事の一覧と、航路ごとの道(形は viewer/src/data/site/library.ts の Trips)。"""
+    known, stops = {}, []
+
+    def number(s):
+        if s["id"] not in known:
+            known[s["id"]] = len(stops)
+            stops.append([s["id"], s["title"], s["out"]])
+        return known[s["id"]]
+    body = [[[o["key"], [number(s) for s in o["stops"]],
+              sum(1 << k for k, s in enumerate(o["stops"]) if s.get("mutual"))] for o in t] for t in trips]
+    return deflate(json.dumps({"stops": stops, "trips": body}, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+def _trips(root, out, jobs, count) -> int:
+    """名の知れた記事の組を無作為に選び、航路を解いて書く。まとまりの数を返す。"""
+    ids = [b["id"] for b in Atlas(root).picks(PICKS, seed=1, known=True)]
+    rng = np.random.default_rng(2)
+    pairs = {tuple(rng.choice(ids, 2, replace=False).tolist()): None for _ in range(count if len(ids) > 1 else 0)}
+    with ProcessPoolExecutor(jobs, initializer=_init_two, initargs=(root,)) as pool:
+        found = [t for t in pool.map(_solve_trip, pairs, chunksize=8) if t]   # 道の無い組は除く
+    pieces = [found[i:i + TRIP_PIECE] for i in range(0, len(found), TRIP_PIECE)]
+    for k, trips in enumerate(pieces):
+        (out / f"trips.{k}.bin").write_bytes(_encode_trips(trips))
+    return len(pieces)
+
+
 # ---- 全体 -------------------------------------------------------------------
 
 def copy_app(site: Path) -> bool:
@@ -436,6 +473,8 @@ def main(a) -> None:
     version = hashlib.sha1(f"{FORMAT}:{piece}:{block}:{meta['generated_at']}".encode()).hexdigest()[:10]
     out, head = site / "d" / version, site / "site.json"
     if a.force or not head.exists() or json.loads(head.read_text("utf-8"))["version"] != version:
+        if not (root / "index" / "seat.npy").exists():
+            raise FileNotFoundError(f"{root} に星の席がありません(python -m wu run publish --force で作り直す)")
         head.unlink(missing_ok=True)   # 途中で止まった生成物を、完成品として配らない
         shutil.rmtree(site / "d", ignore_errors=True)
         dirs.ensure(out)
@@ -448,18 +487,21 @@ def main(a) -> None:
                      pool.submit(_sorted_names, root, out, piece),
                      pool.submit(_names, root, out, piece),
                      pool.submit(_aliases, root, out)]
-            cuts = pool.submit(_tables, root, out)
+            tables = pool.submit(_tables, root, out)
             shelves = [x for t in tasks for x in
                        (t.result() if isinstance(t.result(), list) else [t.result()])]
-            cuts = cuts.result()
+            tables.result()
         log("リンク・名前・星")
         shelves.append(_related(root, out, jobs, log))
         log("関連記事")
         shelves.append(_two(root, out, jobs))
+        log("2 歩先の表")
+        trips = _trips(root, out, jobs, TRIPS)
         head.write_text(json.dumps({
             "format": FORMAT, "version": version, "generated_at": meta["generated_at"],
-            "pos": cuts, "block": block, "shelves": dict(shelves)}, separators=(",", ":")), "utf-8")
-        log("2 歩先の表")
+            "first": min(FIRST, meta["n_articles"]), "block": block, "trips": trips,
+            "shelves": dict(shelves)}, separators=(",", ":")), "utf-8")
+        log("おまかせの航路")
     info, date = json.loads(head.read_text("utf-8")), _dump_date(dirs)
     if info.get("dump_date") != date:
         head.write_text(json.dumps({**info, "dump_date": date}, separators=(",", ":")), "utf-8")

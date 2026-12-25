@@ -3,15 +3,18 @@
 //
 //   node tests/site.check.ts <data/site> <answers.json>
 //
-// answers.json は tests/test_site.py が query.Atlas の答えから作る。同じ良さの道や
+// answers.json は tests/test_site.py が、出版した星の位置と query.Atlas の答えから作る。同じ良さの道や
 // 同点の記事が複数あるときは、どちらを選んでもよいものとして比べる。
 
 import assert from 'node:assert/strict'
 import { open, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { byBrightness } from '../src/data/atlas.ts'
+import { Hall, magnitudes } from '../src/data/site/client.ts'
 import { inflate } from '../src/data/site/codec.ts'
 import { parseIndeg } from '../src/data/site/graph.ts'
 import { Library } from '../src/data/site/library.ts'
+import { readForms, seatPositions } from '../src/data/site/seats.ts'
 
 const [site, file] = process.argv.slice(2)
 const head = JSON.parse(await readFile(join(site, 'site.json'), 'utf8'))
@@ -40,6 +43,31 @@ const cross = await inflate(await read('cross.bin'))
 const fresh = () => new Library(read, head, universe.galaxies.map(g => ({ ...g, macro: g.macro })), indeg, cross)
 const lib = fresh()
 const { router } = lib as unknown as { router: { worth: number; cost(p: number[]): number; leaps(p: number[]): number } }
+
+/** 端末ごとの丸めの違いだけを許して、位置を比べる。 */
+const samePlaces = (got: Int16Array, want: number[], label: string): void => {
+  assert.equal(got.length, want.length, label)
+  want.forEach((x, i) => assert.ok(Math.abs(got[i] - x) <= 1, `${label}: ${Math.floor(i / 3)} 番の星 ${got[i]} / ${x}`))
+}
+if (answers.forms) { // いろいろな形の銀河(渦巻・楕円・塊)
+  const { b, galaxies, seats } = answers.forms
+  readForms(new Uint8Array(Buffer.from(b, 'base64')), galaxies).forEach((form, g) => {
+    const got = new Int16Array(form.n * 3)
+    seatPositions(form, got)
+    samePlaces(got, seats[g], `${g} 番の形`)
+  })
+}
+if (answers.stars) {
+  const order = byBrightness(magnitudes(indeg))
+  const hall = new Hall(universe.galaxies, await inflate(await read('forms.bin')), order.subarray(0, head.first), await read('first.bin'), n)
+  const seat = await read('seat.bin')
+  assert.equal(seat.length, hall.at[universe.galaxies.length])
+  const early = [...order.subarray(0, head.first)].map(id => [id, ...hall.local.subarray(id * 3, id * 3 + 3)])
+  universe.galaxies.forEach((_, g) => hall.arrive(g, seat.subarray(hall.at[g], hall.at[g + 1])))
+  samePlaces(hall.local, answers.stars, '星の位置')
+  for (const [id, ...p] of early) assert.deepEqual(p, [...hall.local.subarray(id * 3, id * 3 + 3)], `${id} 番の星の、最初の席`)
+  console.log(`星の位置: ${n} 件一致(うち最初から席にいる星 ${early.length})`)
+}
 
 const mid = xs => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)] ?? 0
 const report = (label, runs) => console.log(
@@ -136,6 +164,20 @@ await each('航路(すべて)', answers.routes, async ([a, b, want]) => {
   if (mine) assert.equal(new Set(ids(mine)).size, mine.stops.length)
   better[x < y - 1e-6 ? 'near' : 'same']++
 })
+const trips = await Promise.all(Array.from({ length: 80 }, () => lib.trip()))
+await each('解いてある航路', trips, async options => {
+  const [first] = options
+  const [a, b] = [first.stops[0].id, first.stops.at(-1).id]
+  assert.equal(first.key, 'short')
+  const [found] = await lib.routes(a, b)
+  assert.ok(Math.abs(router.cost(ids(first)) - router.cost(ids(found))) < 1e-6, `${a} → ${b}`)
+  for (const o of options) {
+    assert.deepEqual([o.stops[0].id, o.stops.at(-1).id], [a, b])
+    const stops = await lib.stops(ids(o))
+    assert.deepEqual(stops.map(s => ({ ...s, links: undefined })), o.stops.map(s => ({ ...s, links: undefined })))
+  }
+})
+assert.ok(trips.some(o => o.length > 1), '道が 2 つ以上ある、解いてある航路が 1 件も無い')
 assert.ok(used.two > 0, '2 歩先の表を使う航路が 1 件も無い')
 console.log(`2 歩先の表を読んだ回数: ${used.two}`)
 report('最短の道', firstRuns)

@@ -2,24 +2,26 @@
 // 静的サイト版の入口: 宇宙の読み込みと、計算スレッドへの問い合わせ。
 //
 // 注意:
-// - 星は明るい順に届く。最初の区切りだけで宇宙を見せ、残りは眺めている間に読む。
-//   答え(記事・航路)は場所を待たずに返し、場所が届いたら描く側が直す(onPlaced)。
-// - 届くのは位置の上位バイトだけで、下位バイトは近くで見る銀河の分を後から読む
-//   (いつ読むかは、画面上のずれを見て space/engine.ts が決める)。
+// - 星の位置は届かない。銀河ごとの席の位置を計算し(seats.ts)、最初に席の分かる明るい星を
+//   座らせ、ほかの星は空いた席に仮に置く。席の集まりは同じなので、眺めは最初から変わらない。
+// - どの暗い星がどの席かは、近くで見る銀河の分を後から読む(いつ読むかは space/engine.ts が
+//   決める)。答え(記事・航路)は席を待たずに返し、届いたら描く側が直す(onSeated)。
 
 import type { Api } from '../api.ts'
-import { SCHEMA_VERSION, UNPLACED, byBrightness } from '../atlas.ts'
+import { SCHEMA_VERSION, byBrightness, galaxyOf } from '../atlas.ts'
 import type { Atlas, Galaxy, Universe } from '../atlas.ts'
 import { inflate } from './codec.ts'
 import { parseIndeg } from './graph.ts'
 import { FORMAT } from './library.ts'
 import type { Head } from './library.ts'
 import { get, reader } from './net.ts'
+import { Seats, readForms, seatBits, seatPositions } from './seats.ts'
+import type { Form } from './seats.ts'
 import type { Read } from './shelf.ts'
 import type { Answer, Ask, Method } from './worker.ts'
 
-/** 間の星がこの数までの銀河は、間も含めて 1 回で読む。 */
-const FINE_GAP = 1000
+/** 間がこのバイト数までの銀河の席順は、間も含めて 1 回で読む。 */
+const SEAT_GAP = 2000
 const RETRY_MS = 10_000
 
 let worker: Worker | null = null
@@ -73,46 +75,92 @@ export function magnitudes(indeg: Int32Array): Uint8Array {
   return out
 }
 
-/** 明るい順の from 番目からの星の、およその位置を書き込む(上位バイト x,y,z。下位は中央の値とみなす)。 */
-export function placeStars(local: Int16Array, order: Uint32Array, from: number, b: Uint8Array): void {
-  const n = b.length / 3
-  for (let i = 0; i < n; i++) {
-    const id = order[from + i]
-    for (let k = 0; k < 3; k++) local[id * 3 + k] = (b[k * n + i] << 8) | 128
+/** 全銀河の席と、そこに座る星。 */
+export class Hall {
+  /** 星番号順の位置(銀河の中心から。半径で割り 32767 倍)。 */
+  readonly local: Int16Array
+  /** 銀河 g の席順は、seat.bin の at[g] から at[g + 1] まで。 */
+  readonly at: Uint32Array
+  private readonly galaxies: Pick<Galaxy, 'start' | 'n' | 'kind'>[]
+  private readonly forms: Form[]
+  /** 銀河ごとの、席の分かっている星の数(星は有名な順なので、必ず先頭から続く)。 */
+  private readonly known: Uint32Array
+
+  /** bright = 明るい順の星番号、first = その席の番号を詰めたもの。 */
+  constructor(galaxies: Pick<Galaxy, 'start' | 'n' | 'kind'>[], forms: Uint8Array, bright: Uint32Array, first: Uint8Array, n: number) {
+    this.galaxies = galaxies
+    this.forms = readForms(forms, galaxies)
+    this.local = new Int16Array(n * 3)
+    this.known = new Uint32Array(galaxies.length)
+    this.at = new Uint32Array(galaxies.length + 1)
+    galaxies.forEach((g, i) => {
+      this.at[i + 1] = this.at[i] + Math.ceil((g.n * seatBits(g.n)) / 8)
+    })
+    const seat = new Int32Array(n)
+    const from = new Seats(first)
+    for (const id of bright) {
+      const g = galaxyOf(galaxies, id)
+      seat[id] = from.next(seatBits(galaxies[g].n))
+      this.known[g]++
+    }
+    galaxies.forEach((g, i) => {
+      const sit = seat.subarray(g.start, g.start + g.n)
+      const taken = new Uint8Array(g.n)
+      for (let k = 0; k < this.known[i]; k++) taken[sit[k]] = 1
+      for (let k = this.known[i], s = 0; k < g.n; k++, s++) {
+        while (taken[s]) s++
+        sit[k] = s
+      }
+      this.sit(i, sit)
+    })
+  }
+
+  settled(id: number): boolean {
+    const g = galaxyOf(this.galaxies, id)
+    return id - this.galaxies[g].start < this.known[g]
+  }
+
+  /** 銀河 g の席順が届いた。 */
+  arrive(g: number, b: Uint8Array): void {
+    const { n } = this.galaxies[g]
+    const from = new Seats(b)
+    this.known[g] = n
+    this.sit(g, Int32Array.from({ length: n }, () => from.next(seatBits(n))))
+  }
+
+  /** 星を、割り当てられた席へ動かす。 */
+  private sit(g: number, seat: Int32Array): void {
+    const { start, n } = this.galaxies[g]
+    const place = new Int16Array(n * 3)
+    seatPositions(this.forms[g], place)
+    for (let k = 0; k < n; k++) {
+      for (let c = 0; c < 3; c++) this.local[(start + k) * 3 + c] = place[seat[k] * 3 + c]
+    }
   }
 }
 
-/** 記事 start から続く星の位置を、下位バイト(1 記事 3 バイト)で仕上げる。 */
-export function refineStars(local: Int16Array, start: number, b: Uint8Array): void {
-  for (let i = 0; i < b.length; i++) local[start * 3 + i] = (local[start * 3 + i] & ~255) | b[i]
-}
-
-/** 近くで見る銀河の、細かい位置を読む係。 */
-function refiner(
-  read: Read, galaxies: Galaxy[], local: Int16Array, placed: Promise<void>, tell: (gal: number) => void,
-) {
+/** 近くで見る銀河の、席順を読む係。 */
+function usher(read: Read, hall: Hall, tell: (gal: number) => void) {
+  const { at } = hall
   const known = new Map<number, Promise<void>>()
   const fetchRun = (run: number[]): void => {
-    const from = galaxies[run[0]].start
-    const last = galaxies[run[run.length - 1]]
-    const work = Promise.all([read('fine.bin', from * 3, (last.start + last.n) * 3), placed]).then(([b]) => {
+    const from = at[run[0]]
+    const work = read('seat.bin', from, at[run[run.length - 1] + 1]).then(b => {
       for (const i of run) {
-        const { start, n } = galaxies[i]
-        refineStars(local, start, b.subarray((start - from) * 3, (start - from + n) * 3))
+        hall.arrive(i, b.subarray(at[i] - from, at[i + 1] - from))
         tell(i)
       }
     })
     for (const i of run) known.set(i, work)
-    // 読めなくてもおよその位置で使える。間をおいて、次に要るときにやり直す。
+    // 読めなくても仮の席で使える。間をおいて、次に要るときにやり直す。
     work.catch(() => setTimeout(() => run.forEach(i => known.delete(i)), RETRY_MS))
   }
   return async (gals: Iterable<number>): Promise<void> => {
-    const want = [...new Set(gals)].sort((a, b) => a - b)
+    const want = [...new Set(gals)].sort((a, b) => a - b).filter(i => at[i + 1] > at[i])
     let run: number[] = []
     for (const i of want) {
       if (known.has(i)) continue
-      const last = galaxies[run[run.length - 1]]
-      if (last && galaxies[i].start - (last.start + last.n) > FINE_GAP) {
+      if (run.length && at[i] - at[run[run.length - 1] + 1] > SEAT_GAP) {
         fetchRun(run)
         run = []
       }
@@ -132,15 +180,16 @@ export async function loadSite(onProgress: (p: number) => void): Promise<Atlas> 
   const read = reader(base)
   let steps = 0
   const step = <T>(p: Promise<T>): Promise<T> => p.then(v => {
-    onProgress(++steps / 3)
+    onProgress(++steps / 4)
     return v
   })
   const cross = read('cross.bin').then(inflate)
   cross.catch(() => undefined) // 失敗は、計算が要る問い合わせのときに伝える
-  const [u, degrees, first] = await Promise.all([
+  const [u, degrees, forms, first] = await Promise.all([
     step(read('universe.json').then(b => JSON.parse(new TextDecoder().decode(b)) as Universe)),
     step(read('indeg.bin').then(inflate)),
-    step(read('pos.0.bin').then(inflate)),
+    step(read('forms.bin').then(inflate)),
+    step(read('first.bin')),
   ])
   if (u.meta.schema_version !== SCHEMA_VERSION) {
     throw new Error(`データ形式 ${u.meta.schema_version} には対応していません(対応: ${SCHEMA_VERSION})`)
@@ -149,8 +198,7 @@ export async function loadSite(onProgress: (p: number) => void): Promise<Atlas> 
   const indeg = parseIndeg(degrees, n)
   const mag = magnitudes(indeg)
   const order = byBrightness(mag)
-  const local = new Int16Array(n * 3).fill(UNPLACED)
-  placeStars(local, order, 0, first)
+  const hall = new Hall(u.galaxies, forms, order.subarray(0, head.first), first, n)
 
   worker?.terminate()
   worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' })
@@ -158,29 +206,15 @@ export async function loadSite(onProgress: (p: number) => void): Promise<Atlas> 
   const places = u.galaxies.map(g => ({ start: g.start, n: g.n, macro: g.macro }))
   const to = worker
   ready = cross.then(cross => to.postMessage({ setup: { base, head, places, indeg, cross } } satisfies Ask))
-  ready.catch(() => undefined)
+  ready.then(warm, () => undefined)
 
-  let shown = head.pos[1]
-  let tell: (shown: number) => void = () => {}
-  const later = reader(base, true)
-  const placed = (async () => {
-    for (let k = 1; k + 1 < head.pos.length; k++) {
-      placeStars(local, order, head.pos[k], await inflate(await later(`pos.${k}.bin`)))
-      shown = head.pos[k + 1]
-      tell(shown)
-    }
-  })()
-  placed.then(warm, () => undefined) // 届かなかった星は、銀河の中心にあるものとして扱う
-  let refined: (gal: number) => void = () => {}
-  const refine = refiner(later, u.galaxies, local, placed, gal => refined(gal))
+  let seated: (gal: number) => void = () => {}
   return {
-    ...u, meta: { ...u.meta, dump_date: head.dump_date }, local, mag, order, refine,
-    onRefined: f => {
-      refined = f
-    },
-    onPlaced: f => {
-      tell = f
-      f(shown)
+    ...u, meta: { ...u.meta, dump_date: head.dump_date }, local: hall.local, mag, order,
+    settled: id => hall.settled(id),
+    seat: usher(reader(base, true), hall, gal => seated(gal)),
+    onSeated: f => {
+      seated = f
     },
   }
 }
@@ -188,7 +222,7 @@ export async function loadSite(onProgress: (p: number) => void): Promise<Atlas> 
 /** 通信を控える設定か。 */
 export const thrifty = (): boolean => (navigator as { connection?: { saveData?: boolean } }).connection?.saveData === true
 
-/** 星が届き終え、手が空いたら、最初のジャンプで要る目次(計約 0.3 MB)を読んでおく。 */
+/** 宇宙が見えた後、手が空いたら、最初のジャンプで要る目次(計約 0.3 MB)を読んでおく。 */
 function warm(): void {
   if (thrifty()) return
   const go = (): void => {
@@ -204,7 +238,9 @@ export const siteApi: Api = {
   lookup: title => ask('lookup', [title]),
   titles: galaxy => ask('titles', [galaxy]),
   brief: id => ask('brief', [id]),
-  picks: (n, known = false) => ask('picks', [n, known]),
+  picks: n => ask('picks', [n]),
+  trip: () => ask('trip', []),
+  stops: path => ask('stops', [path]),
   routes: (from, to, signal) => ask('routes', [from, to], signal),
   others: (from, to, first, found, signal) => ask('others', [from, to, first], signal, found),
   near: (from, to, known) => ask('near', [from, to, known]),

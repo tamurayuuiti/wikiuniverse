@@ -295,6 +295,19 @@ async function showRoute(ends: { from: Brief; to: Brief }, record: boolean, foun
   }
 }
 
+/** 解いてある航路を見せる。 */
+function showTrip(options: Option[]): void {
+  depart()
+  const brief = ({ id, title, galaxy }: Stop): Brief => ({ id, title, galaxy })
+  const [from, to] = [options[0].stops[0], options[0].stops[options[0].stops.length - 1]].map(brief)
+  const plan: Plan = { from, to, options, full: true }
+  met.set(from.title, from).set(to.title, to)
+  wish = null
+  quest?.abort()
+  showScene({ kind: 'route', plan, pick: 0, at: -1 })
+  writeUrl(routeHash(plan, 0))
+}
+
 function showScene(scene: RouteScene): void {
   const { from, to } = scene.plan
   set({ mode: 'route', scene, from, to, started: true, hover: null, preview: null, playing: false })
@@ -367,6 +380,19 @@ export function visitStop(at: number, playing = false): void {
   if (scene.kind !== 'route' || scene.plan.yet || at < -1 || at >= stopsOf(scene).length) return
   const next = { ...scene, at }
   set({ scene: next, last: next, playing, preview: null, hover: null })
+  if (at >= 0) void dress(next)
+}
+
+/** 駅から出ているリンク(眺めの飾り)がまだ無ければ、読んで足す。 */
+async function dress({ plan, pick }: RouteScene): Promise<void> {
+  const { key, stops } = plan.options[pick]
+  if (!api.stops || stops.every(s => s.links)) return
+  const full = await api.stops(stops.map(s => s.id)).catch(() => null) // 飾りなので、読めなくても旅は続く
+  const { last, scene } = useStore.getState()
+  if (!full || last?.plan.from.id !== plan.from.id || last.plan.to.id !== plan.to.id) return
+  const options = last.plan.options.map(o => (o.key === key ? { key, stops: full } : o))
+  const next = { ...last, plan: { ...last.plan, options } }
+  set(scene === last ? { scene: next, last: next } : { last: next })
 }
 
 export function setPlaying(playing: boolean): void {
@@ -406,6 +432,7 @@ export function toggleBare(): void {
 export async function surprise(): Promise<void> {
   let next: Promise<void> | undefined
   if (useStore.getState().mode === 'route') {
+    if (api.trip) return attempt(api.trip(), showTrip)
     await attempt(api.picks(2, true), ([from, to]) => {
       next = showRoute({ from, to }, true)
     })

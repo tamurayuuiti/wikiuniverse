@@ -41,7 +41,8 @@ export interface Stop extends Brief {
   mutual?: boolean
   /** この記事から出ているリンクの総数と、そのうち名の知れた行き先。 */
   out: number
-  links: number[]
+  /** 解いてある航路(trip)では、旅に出て stops で読むまで無い。 */
+  links?: number[]
 }
 
 export interface Option {
@@ -58,6 +59,8 @@ export interface Plan {
   yet?: 'seeking' | 'lost'
   /** 別の道を探したか(静的サイト版だけ。サーバは最初からすべての道を返す)。 */
   others?: 'unasked' | 'seeking' | 'done'
+  /** 話題をつたう道まで、すべて調べてある(静的サイト版の、解いてある航路)。 */
+  full?: boolean
 }
 
 export interface Api {
@@ -73,7 +76,12 @@ export interface Api {
   others?: (from: number, to: number, first: number[], found: (o: Option[]) => void, signal: AbortSignal) => Promise<Option[]>
   /** 話題をつたう道を探す。known より良い道が無ければ null。サーバは routes で一緒に返す。 */
   near?: (from: number, to: number, known: number[][]) => Promise<Option | null>
+  /** known = 名の知れた記事だけから(サーバだけ。静的サイト版は trip を使う)。 */
   picks: (n: number, known?: boolean) => Promise<Brief[]>
+  /** 書き出しのときに解いてある、名の知れた 2 記事の間の航路をひとつ(静的サイト版だけ)。 */
+  trip?: () => Promise<Option[]>
+  /** 道の駅を、名の知れた行き先つきで読む(静的サイト版だけ)。 */
+  stops?: (path: number[]) => Promise<Stop[]>
   /** この記事を出発地とする航路に要るものを、先に読んでおく(静的サイト版だけ)。 */
   prepare?: (from: number) => void
 }

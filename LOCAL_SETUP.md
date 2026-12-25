@@ -68,7 +68,7 @@ data/
 ├── layout/      # [成果] 座標 run 別ディレクトリ(命名 <YYYYMMDD>_<slug>、§6)
 │   └── <run>/   #   macro/galaxy/article_positions + layout_meta + preview + shards(キャッシュ)
 ├── atlas/       # [成果=配信] ビューア公開面(universe.json + stars.bin + index/)
-└── site/        # [中間] 静的サイト(README「静的サイト版」。約 618 MB、再生成可)
+└── site/        # [中間] 静的サイト(README「静的サイト版」。約 612 MB、再生成可)
 ```
 
 - パスを触る改修は `wu/paths.py` の `Dirs` クラスと成果物レジストリ
@@ -249,7 +249,7 @@ python -m wu --base data/next run catalog layout_global layout_local publish sit
 ### 静的サイトを公開する(GitHub Pages)
 
 公開は、手動で動かす `.github/workflows/publish.yml` が行う。画面は main からその場でビルドし、
-データは Release の `site-data.tar` から取り出す(618 MB を Git の履歴に入れないため)。
+データは Release の `site-data.tar` から取り出す(612 MB を Git の履歴に入れないため)。
 
 最初の 1 回だけ、GitHub の Settings → Pages で Source を「GitHub Actions」にする。
 
@@ -269,7 +269,7 @@ gh workflow run publish.yml -f data=data-20261201
 - 画面だけを直したときは、main へ入れてから、同じタグで公開し直す。
 - 前のデータに戻すときは、前のタグを指定する。画面が読める形式と違うデータや、欠けたデータは、
   公開の直前の確認(`viewer/tests/site.ready.ts`)で止まり、サイトは前のまま残る。
-- GitHub Pages の制限: サイト全体で 1 GB、通信量の目安は月 100 GB。1 回の訪問で読むのは約 6〜8 MB。
+- GitHub Pages の制限: サイト全体で 1 GB、通信量の目安は月 100 GB。1 回の訪問で読むのは約 1〜3 MB。
 
 ### run の命名と採用
 

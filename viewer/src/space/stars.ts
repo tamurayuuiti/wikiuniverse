@@ -112,8 +112,6 @@ export class Stars {
   /** 描く星の数(counts の合計)。 */
   private total: number
   private moving = true
-  private shown: number
-  private fraction: number
   /** GPU へ送り直す星(銀河番号)。all は全部。 */
   private readonly late = new Set<number>()
   private all = true
@@ -123,10 +121,8 @@ export class Stars {
     this.gl = gl
     this.atlas = a
     const G = a.galaxies.length
-    this.shown = from?.shown ?? a.mag.length
-    this.counts = from?.counts ?? brightest(a.galaxies, a.mag, a.order, this.shown)
-    this.fraction = from?.fraction ?? 1
-    this.total = from?.total ?? this.shown
+    this.counts = from?.counts ?? brightest(a.galaxies, a.mag, a.order, a.mag.length)
+    this.total = from?.total ?? a.mag.length
     this.firsts = new Int32Array(G)
     this.lengths = new Int32Array(G)
     this.program = new Program(gl, VERT, FRAG, ['aStar', 'aMag'])
@@ -179,20 +175,12 @@ export class Stars {
   /** 描く星の割合(暗い星から省く)。 */
   setFraction(f: number): void {
     const { galaxies, mag, order } = this.atlas
-    this.fraction = f
-    this.total = Math.min(this.shown, Math.max(1, Math.floor(mag.length * f)))
+    this.total = Math.max(1, Math.floor(mag.length * f))
     this.counts = brightest(galaxies, mag, order, this.total)
   }
 
-  /** 明るい順に shown 個まで場所が届いた。 */
-  setShown(shown: number): void {
-    this.shown = shown
-    this.all = true
-    this.setFraction(this.fraction)
-  }
-
-  /** 銀河 gal の位置が細かくなった。 */
-  refined(gal: number): void {
+  /** 銀河 gal の星が動いた。 */
+  moved(gal: number): void {
     this.late.add(gal)
   }
 
