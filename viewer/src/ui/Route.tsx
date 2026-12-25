@@ -96,7 +96,7 @@ function Leg({ from, to, turn, onDone }: { from: Stop; to: Stop; turn: boolean; 
         {f.state === 'fail' && <span>本文を読めませんでした</span>}
       </div>
       <small>
-        {f.state === 'ok' && f.reason.section && `「${f.reason.section}」の節 ・ `}
+        {f.state === 'ok' && (f.reason.note ? '脚注 ・ ' : f.reason.section && `「${f.reason.section}」の節 ・ `)}
         {from.out ? `${from.out.toLocaleString('ja-JP')} 本のリンクから` : '\u00a0'}{to.mutual && ' ・ 互いに言及'}
       </small>
     </div>
@@ -232,7 +232,7 @@ function CaptionText({ from, to }: { from: Stop; to: Stop }) {
   if (f.state !== 'ok') return null
   return (
     <div className="caption">
-      <small>「{from.title}」の本文より</small>
+      <small>「{from.title}」の{f.reason.note ? '脚注' : '本文'}より</small>
       <Quote r={f.reason} />
     </div>
   )

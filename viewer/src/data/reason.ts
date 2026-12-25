@@ -4,6 +4,7 @@
 // 注意:
 // - 本文は Wikipedia の現在の版を読む。航路は取得済みのダンプから引くため、その後に
 //   書き換えられた文は見つからない(null を返し、画面でそう伝える)。
+// - 航路のリンクには脚注の中のものも含まれる。本文に無ければ脚注から探し、note で区別する。
 // - 本文は大きい(長い記事で数 MB)。同時に読むのは 2 件までにし、待つ人がいなくなったら
 //   途中でもやめる。
 // - sentenceAt は DOM に依存しない(単体テストの対象)。
@@ -14,6 +15,8 @@ export interface Reason {
   after: string
   /** 文が載っている節の見出し(冒頭なら空)。 */
   section: string
+  /** 本文ではなく、脚注にある。 */
+  note?: boolean
 }
 
 const OPEN = '\u0001'
@@ -77,6 +80,9 @@ async function readAliases(title: string, signal: AbortSignal): Promise<string[]
   return page ? [page.title, ...(page.redirects ?? []).map(r => r.title)] : []
 }
 
+/** 脚注ひとつの中身(本文へ戻る印は含まない)。 */
+const NOTE = '.mw-reference-text'
+
 /** 地の文を優先し、表や脇の囲みは後に回す。 */
 function weight(a: Element): number {
   if (a.closest('table')) return 3
@@ -87,23 +93,30 @@ function weight(a: Element): number {
 
 function find(doc: Document, names: Set<string>): Reason | null {
   const links = [...doc.querySelectorAll('a[rel~="mw:WikiLink"]')]
-    .filter(a => names.has(plain(a.getAttribute('title') ?? '')) && a.textContent.trim() && !a.closest(NOISE))
-    .sort((a, b) => weight(a) - weight(b))
-  for (const a of links) {
-    const block = a.closest('p, li, dd, dt, td, th, figcaption, caption')
-    if (!block) continue
-    a.setAttribute('data-hit', '')
-    const copy = block.cloneNode(true) as Element
-    a.removeAttribute('data-hit')
-    copy.querySelectorAll(NOISE).forEach(e => e.remove())
-    copy.querySelectorAll('ul, ol, dl').forEach(e => e.querySelector('[data-hit]') ?? e.remove())
-    const hit = copy.querySelector('[data-hit]')
-    if (!hit) continue
-    hit.textContent = OPEN + hit.textContent + CLOSE
-    const s = sentenceAt(copy.textContent)
+    .filter(a => names.has(plain(a.getAttribute('title') ?? '')) && a.textContent.trim())
+  for (const a of links.filter(a => !a.closest(NOISE)).sort((a, b) => weight(a) - weight(b))) {
+    const s = quote(a, a.closest('p, li, dd, dt, td, th, figcaption, caption'))
     if (s) return { ...s, section: a.closest('section')?.querySelector('h2, h3, h4')?.textContent.trim() ?? '' }
   }
+  for (const a of links) {
+    const s = quote(a, a.closest(NOTE))
+    if (s) return { ...s, section: '', note: true }
+  }
   return null
+}
+
+/** block の中で、リンク a を含む一文。 */
+function quote(a: Element, block: Element | null): Omit<Reason, 'section'> | null {
+  if (!block) return null
+  a.setAttribute('data-hit', '')
+  const copy = block.cloneNode(true) as Element
+  a.removeAttribute('data-hit')
+  copy.querySelectorAll(NOISE).forEach(e => e.remove())
+  copy.querySelectorAll('ul, ol, dl').forEach(e => e.querySelector('[data-hit]') ?? e.remove())
+  const hit = copy.querySelector('[data-hit]')
+  if (!hit) return null
+  hit.textContent = OPEN + hit.textContent + CLOSE
+  return sentenceAt(copy.textContent)
 }
 
 interface Job {
@@ -125,7 +138,10 @@ export function fetchReason(from: string, to: string, signal: AbortSignal): Prom
     const stop = new AbortController()
     const answer = turn(stop.signal, async () => {
       const doc = await readPage(from, stop.signal)
-      return find(doc, new Set([to])) ?? find(doc, new Set(await readAliases(to, stop.signal)))
+      const direct = find(doc, new Set([to]))
+      if (direct && !direct.note) return direct
+      // 本文では別名で書かれているかもしれない。
+      return find(doc, new Set([to, ...await readAliases(to, stop.signal)]))
     })
     const made = { answer, stop, waiting: 0 }
     cache.set(key, made)
