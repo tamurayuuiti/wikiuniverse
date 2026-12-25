@@ -171,7 +171,7 @@ export class Library {
     for (;;) {
       const some = await (this.trips ??= this.readTrips())
       const one = some.pop()
-      if (!some.length) this.trips = null
+      if (!some.length) this.trips = this.readTrips() // 使い切ったら、次に頼まれる前に読む
       if (one) return one
     }
   }
@@ -200,6 +200,11 @@ export class Library {
   /** 記事と航路で必ず使う目次と、おまかせの航路(ひとまとまり約 4 KB)。 */
   async warm(): Promise<void> {
     await Promise.all([this.g.out.open(), this.g.in.open(), this.rel.open(), this.names.open(), this.two.open(), this.trips ??= this.readTrips()])
+  }
+
+  /** 検索の目次。 */
+  openSearch(): Promise<void> {
+    return this.names.openSearch()
   }
 
   /** a を出発地とする航路で最初に読むもの(リンクと 2 歩先の表。合わせて約 30 KB)。 */

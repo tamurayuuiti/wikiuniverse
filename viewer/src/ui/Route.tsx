@@ -33,7 +33,7 @@ const NAMES: Record<string, string> = {
 
 /** カーソルがこの時間(ms)とどまったら、読みたいものとみなす(通り過ぎただけでは読まない)。 */
 const DWELL = 150
-/** 航路をこの時間(ms)見ていたら、裏で読み始める(次々に引き直すときは読まない)。 */
+/** おまかせの航路は、この時間(ms)見ていたら裏で読み始める(次々に引き直すときは読まない)。 */
 const LINGER = 700
 
 type Found = { state: 'wait' | 'gone' | 'fail' } | { state: 'ok'; reason: Reason }
@@ -103,16 +103,16 @@ function Leg({ from, to, turn, onDone }: { from: Stop; to: Stop; turn: boolean; 
 }
 
 /** 道のり: 駅と、駅の間の一文。一文は、上の区間から 1 つずつ読む。 */
-function Way({ atlas, stops, at }: { atlas: Atlas; stops: Stop[]; at: number }) {
+function Way({ atlas, stops, at, linger }: { atlas: Atlas; stops: Stop[]; at: number; linger: number }) {
   const [begun, setBegun] = useState(false)
   const [read, setRead] = useState<ReadonlySet<number>>(new Set())
   const row = useRef<HTMLLIElement>(null)
   const onDone = useCallback((id: number) => setRead(s => new Set(s).add(id)), [])
   useEffect(() => {
     if (thrifty()) return
-    const t = window.setTimeout(() => setBegun(true), LINGER)
+    const t = window.setTimeout(() => setBegun(true), linger)
     return () => clearTimeout(t)
-  }, [])
+  }, [linger])
   useEffect(() => {
     row.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
   }, [at])
@@ -211,7 +211,7 @@ export function RouteCard({ atlas, scene }: { atlas: Atlas; scene: RouteScene })
         </>
       )}
       <h2>道のり</h2>
-      <Way key={stops.map(s => s.id).join()} atlas={atlas} stops={stops} at={at} />
+      <Way key={stops.map(s => s.id).join()} atlas={atlas} stops={stops} at={at} linger={plan.full ? LINGER : 0} />
       {here ? <Lead key={here.id} title={here.title} />
         : <p className="count">引用: ウィキペディア日本語版(<a href={LICENSE_URL} target="_blank" rel="noreferrer">CC BY-SA 4.0</a>)</p>}
     </Card>

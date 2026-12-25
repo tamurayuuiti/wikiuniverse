@@ -1,12 +1,16 @@
 // src/ui/Hud.tsx
 // 画面の縁の道具: 分野の凡例・足あと・操作・吹き出し。
 
+import { useEffect } from 'react'
 import type { CSSProperties } from 'react'
 import type { Atlas } from '@/data/atlas'
 import { fieldOf } from '@/data/atlas'
 import { useStore } from '@/state/store'
-import { clearFields, goHome, openArticle, surprise, toggleBare, toggleField } from '@/state/voyage'
+import { clearFields, goHome, openArticle, stock, surprise, toggleBare, toggleField } from '@/state/voyage'
 import { About } from './About'
+
+/** 最初の表示の読み込みが済むまで、「どこかへ」の用意を待つ時間(ms)。 */
+const CALM = 3000
 
 const tone = (color: string): CSSProperties => ({ '--c': color }) as CSSProperties
 
@@ -33,6 +37,10 @@ export function Dock({ atlas }: { atlas: Atlas }) {
   const mode = useStore(s => s.mode)
   const started = useStore(s => s.started)
   const now = scene.kind === 'article' ? scene.article.id : -1
+  useEffect(() => {
+    const t = window.setTimeout(stock, CALM)
+    return () => window.clearTimeout(t)
+  }, [])
   return (
     <div className="dock">
       <div className="tools">
