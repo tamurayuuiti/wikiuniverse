@@ -146,10 +146,12 @@ const firstRuns: Run[] = []
 await each('航路(すべて)', answers.routes, async ([a, b, want]) => {
   // 2 歩先の表を必ず使う場合と、手間を見て決める場合(小さな宇宙では使わない)の両方を試す。
   router.worth = router.worth ? 0 : 100
-  const first = await timed(firstRuns, () => lib.routes(a, b)).catch(e => {
+  const bare: number[][] = []
+  const first = await timed(firstRuns, () => lib.routes(a, b, undefined, ([o]) => bare.push(ids(o)))).catch(e => {
     if (want.length) throw e
     return []
   })
+  assert.deepEqual(bare, first.map(ids))
   if (!want.length) return assert.equal(first.length, 0)
   assert.deepEqual(first.map(o => o.key), ['short'])
   const partial: number[] = []

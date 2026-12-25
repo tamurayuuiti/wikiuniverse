@@ -14,7 +14,7 @@
 #   d/<版>/first.bin     明るい順に FIRST 個の星の、席の番号
 #   d/<版>/seat.bin      全記事の席の番号(圧縮なし)。銀河ごとに、記事数で決まる桁数で詰め、
 #                        バイトの境目から始める。近づいた銀河の分だけを読む
-#   d/<版>/indeg.bin, cross.bin, hop.bin   表(全記事ぶんを一度に読む)
+#   d/<版>/indeg.bin, cross.bin   表(全記事ぶんを一度に読む)
 #   d/<版>/picks.json    行き先の候補
 #   d/<版>/trips.<k>.bin 名の知れた 2 記事の間の航路を、すべての道まで解いたもの
 #                        (TRIP_PIECE 組ずつ。「おまかせの航路」がひとつずつ使う)。最短の道には、
@@ -310,23 +310,6 @@ def _tables(root, out):
     (out / "indeg.bin").write_bytes(deflate(varints(zigzag(np.diff(at.indeg, prepend=0)))))
     (out / "cross.bin").write_bytes(
         deflate(np.packbits(at.cross, bitorder="little").tobytes()))
-
-    # 銀河 → 銀河の最も易しい一歩(着く記事の被リンク数の最小)。話題をつたう道の見積もり用。
-    G = len(at.macro)
-    low = np.full(G * G, np.iinfo(np.int32).max, np.int32)
-    for s in range(0, at.n, 100_000):
-        e = min(at.n, s + 100_000)
-        v = np.asarray(at.out_idx[at.out_ptr[s]:at.out_ptr[e]], np.int64)
-        u = np.repeat(np.arange(s, e), np.diff(at.out_ptr[s:e + 1]))
-        m = ~at.cross[u] & ~at.cross[v]
-        np.minimum.at(low, at.galaxy[u[m]].astype(np.int64) * G + at.galaxy[v[m]],
-                      at.indeg[v[m]].astype(np.int32))
-    low = low.reshape(G, G)
-    hop = []
-    for r in low:
-        g = np.flatnonzero(r < np.iinfo(np.int32).max)
-        hop.append(varints([len(g)]) + varints(np.diff(g, prepend=0)) + varints(r[g]))
-    (out / "hop.bin").write_bytes(deflate(b"".join(hop)))
 
     index = Path(root) / "index"
     (out / "forms.bin").write_bytes(deflate((index / "forms.bin").read_bytes()))

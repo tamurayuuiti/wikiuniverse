@@ -855,7 +855,7 @@ export class Engine {
       spark(this.ctx, p.x, p.y, here ? 7 : 4.6, fieldOf(this.atlas, x.galaxy).color, 1)
       if (here) ring(this.ctx, p.x, p.y, 15 + (this.calm ? 0 : Math.sin(this.time * 1.6) * 1.2), INK, 0.7)
       else if (hot?.kind === 'stop' && hot.index === i) ring(this.ctx, p.x, p.y, 11, INK, 0.8)
-      labels.push({
+      if (x.title) labels.push({
         key: `r-${x.id}`, text: x.title, x: p.x, y: p.y + (here ? 34 : 21), size: here ? 21 : 15,
         color: here ? '#ffffff' : '#dbe5ff', alpha: 1, rank: 1e6 - Math.abs(i - Math.max(at, 0)), weight: 600,
       })
