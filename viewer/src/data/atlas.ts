@@ -52,27 +52,26 @@ export interface Universe {
   galaxies: Galaxy[]
 }
 
-/** まだ場所の届いていない星の印(local の値。実際の位置は ±32767 に収まる)。 */
-export const UNPLACED = -32768
-
 export interface Atlas extends Universe {
   /** 銀河中心からの相対位置(半径で割り 32767 倍)。 */
   local: Int16Array
   mag: Uint8Array
   /** 明るい順の星番号。 */
   order: Uint32Array
-  /** 星が明るい順に少しずつ届くとき、届いた数を知らせる先を決める。 */
-  onPlaced?: (tell: (shown: number) => void) => void
-  /** 銀河の中の細かい位置を読む(静的サイト版は、近くで見る銀河の分だけを後から読む)。 */
-  refine?: (gals: Iterable<number>) => Promise<void>
-  /** 細かい位置が届いた銀河を知らせる先を決める。 */
-  onRefined?: (tell: (gal: number) => void) => void
+  /**
+   * 星が自分の席にいるか(無ければ、すべての星が席にいる)。静的サイト版の暗い星は、
+   * 近づいた銀河の席順が届くまで、同じ銀河の空いた席に仮に置いてある。
+   */
+  settled?: (id: number) => boolean
+  /** 行き先の銀河の席順を、すぐに読む(静的サイト版だけ)。前の場所の周りで残っていた分はやめる。 */
+  seat?: (gals: Iterable<number>) => void
+  /** 周りに見える銀河の席順を、渡した順に少しずつ読む(静的サイト版だけ)。呼び直すと入れ替わる。 */
+  seatNear?: (gals: Iterable<number>) => void
+  /** 席順が届いた銀河を知らせる先を決める。 */
+  onSeated?: (tell: (gal: number) => void) => void
 }
 
-/** 細かい位置が届くまでの、座標のずれの最大(銀河の半径に対する比。各軸)。 */
-export const COARSE = 128 / 32767
-
-export const isPlaced = (a: Atlas, id: number): boolean => a.local[id * 3] !== UNPLACED
+export const isSettled = (a: Atlas, id: number): boolean => a.settled?.(id) ?? true
 
 /** stars.bin を検証して配列へ分ける。 */
 export function decodeStars(buf: ArrayBuffer, n: number): { local: Int16Array; mag: Uint8Array } {
@@ -135,10 +134,9 @@ export function galaxyOf(galaxies: { start: number; n: number }[], id: number): 
   return lo
 }
 
-/** 星の世界座標。場所がまだ届いていなければ、属する銀河の中心。 */
+/** 星の世界座標(席順が届いていない星は、仮の席)。 */
 export function starPosition(a: Atlas, id: number, gal = galaxyOf(a.galaxies, id)): Vec3 {
   const g = a.galaxies[gal]
-  if (!isPlaced(a, id)) return [g.x, g.y, g.z]
   const k = g.r / 32767
   return [
     g.x + a.local[id * 3] * k,

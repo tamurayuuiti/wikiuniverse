@@ -28,7 +28,7 @@ export function Lead({ title }: { title: string }) {
   // 作者とライセンスを示せない画像は出さない。
   const credit = s?.image ? imagePage(s.image) : null
   return (
-    <div className="lead">
+    <div className={s ? 'lead' : 'lead none'}>
       {s?.image && credit && (
         <a className="pic" href={credit} target="_blank" rel="noreferrer" title="画像の作者とライセンスを見る">
           <img src={s.image} alt="画像の作者とライセンス" />

@@ -23,13 +23,14 @@ from __future__ import annotations
 import json
 import os
 import time
+from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
 from ..dumpio import now_iso, write_json
 from ..paths import Dirs
 from ..stats import load_titles
-from . import naming, shape
+from . import naming, seats, shape
 
 SCHEMA_VERSION = 1
 MAGIC = b"WUA1"
@@ -88,6 +89,29 @@ def _reps(title, cross, own_in, indeg, offset, k: int = 10) -> list[list[int]]:
             o = [int(s + np.argmin(cross[s:e]))]
         out.append(o)
     return out
+
+
+def _seat(task):
+    P, g, medium = task
+    form, of, seat = seats.assign(P, g, medium)
+    keep = (shape.neighbour_recall(P, seat[of])
+            if len(P) >= shape.SPIRAL_MIN and g % 8 == 0 else None)   # 保持率は標本で足りる
+    return form, of, np.clip(np.rint(seat[of] * 32767), -32767, 32767).astype(np.int16), keep
+
+
+def _seat_all(P, C, R, offset, medium):
+    """全銀河の (形, 記事ごとの席の番号, 星の位置, 近傍保持率)。"""
+    tasks = ((((P[s:e] - C[g]) / R[g]), g, medium[g])
+             for g, (s, e) in enumerate(zip(offset, offset[1:])))
+    if len(P) < 50_000:
+        done = list(map(_seat, tasks))
+    else:
+        with ProcessPoolExecutor(max(1, min(6, (os.cpu_count() or 2) - 2))) as pool:
+            done = list(pool.map(_seat, tasks, chunksize=16))
+    forms, of, pos, keep = zip(*done)
+    known = [(k, len(p)) for k, p in zip(keep, of) if k is not None]
+    recall = sum(k * m for k, m in known) / sum(m for _, m in known) if known else None
+    return forms, np.concatenate(of).astype(np.int32), np.concatenate(pos), recall
 
 
 def main(a) -> None:
@@ -168,16 +192,9 @@ def main(a) -> None:
     C = np.stack([np.asarray(gpos[c], np.float64) for c in "xyz"], axis=1)
     R = np.maximum(np.asarray(gpos["radius"], np.float64), 0.5)
     klass = [str(c) for c in cat["display_class"]]
-    pos = np.zeros((n, 3), np.int16)
-    keep, weight = 0.0, 0
-    for g in range(G):
-        s, e = int(offset[g]), int(offset[g + 1])
-        L = (P[s:e] - C[g]) / R[g]
-        Q = shape.shape(L, g, diffuse=klass[g] == "medium")
-        if e - s >= shape.SPIRAL_MIN and g % 8 == 0:   # 保持率は標本で足りる
-            keep += shape.neighbour_recall(L, Q) * (e - s)
-            weight += e - s
-        pos[s:e] = np.clip(np.rint(Q * 32767), -32767, 32767)
+    forms, seat, pos, recall = _seat_all(P, C, R, offset, [k == "medium" for k in klass])
+    np.save(idx / "seat.npy", seat)
+    (idx / "forms.bin").write_bytes(seats.encode_forms(forms))
     mag = np.rint(255 * np.log2(1 + indeg) / np.log2(2 + indeg.max())).astype(np.uint8)
     with open(out / "stars.bin", "wb") as f:
         f.write(MAGIC + np.uint32(n).tobytes())
@@ -231,7 +248,7 @@ def main(a) -> None:
                  "link_source": source, "n_articles": n,
                  "n_links": int(len(out_idx)), "max_in": int(indeg.max()),
                  "quality": {"shape_neighbour_recall10":
-                             round(keep / weight, 4) if weight else None}},
+                             None if recall is None else round(recall, 4)}},
         "fields": fields,
         "macros": [{"id": m, "x": r2(mpos["x"][m]), "y": r2(mpos["y"][m]),
                     "z": r2(mpos["z"][m]), "r": r2(mpos["radius"][m]),

@@ -1,15 +1,21 @@
 // src/ui/Route.tsx
 // 航路の案内: 道の選択、駅の一覧、「なぜ繋がるのか」の一文、旅の途中の字幕。
+//
+// 注意:
+// - 一文のために読む Wikipedia の本文は大きい(1 記事で 0.1〜0.4 MB)。前の区間から 1 つずつ
+//   裏で読み、触れられた区間と旅でもうすぐ通る区間は先に読む。航路を離れたらやめる。
+// - 通信を控える設定では、触れられた区間と、旅でもうすぐ通る区間だけを読む。
 
-import { useEffect, useRef, useState } from 'react'
-import type { CSSProperties } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { CSSProperties, PointerEvent } from 'react'
 import type { Option, Stop } from '@/data/api'
 import { api } from '@/data/api'
 import type { Atlas } from '@/data/atlas'
 import { fieldOf } from '@/data/atlas'
 import type { Reason } from '@/data/reason'
 import { fetchReason } from '@/data/reason'
-import { LICENSE_URL } from '@/data/wiki'
+import { thrifty } from '@/data/site/client'
+import { LICENSE_URL, fetchSummary, glance } from '@/data/wiki'
 import { stopsOf, useStore } from '@/state/store'
 import type { RouteScene } from '@/state/store'
 import { openArticle, openRoute, pickOption, seekNear, seekOthers, setPlaying, setPreview, visitStop } from '@/state/voyage'
@@ -25,24 +31,32 @@ const NAMES: Record<string, string> = {
   quiet: '有名な記事を通らない道',
 }
 
+/** カーソルがこの時間(ms)とどまったら、読みたいものとみなす(通り過ぎただけでは読まない)。 */
+const DWELL = 150
+/** 航路をこの時間(ms)見ていたら、裏で読み始める(次々に引き直すときは読まない)。 */
+const LINGER = 700
+
 type Found = { state: 'wait' | 'gone' | 'fail' } | { state: 'ok'; reason: Reason }
 
-function useReason(from: string, to: string): Found {
-  const key = `${from}\n${to}`
+function useReason(from: Stop, to: Stop, wanted = true): Found {
+  const key = `${from.title}\n${to.title}`
   const [got, setGot] = useState<{ key: string; found: Found } | null>(null)
+  const { quote } = to
+  const need = wanted && !quote
   useEffect(() => {
-    let live = true
+    if (!need) return
+    const [a, b] = key.split('\n')
+    const stop = new AbortController()
     const put = (found: Found): void => {
-      if (live) setGot({ key: `${from}\n${to}`, found })
+      if (!stop.signal.aborted) setGot({ key, found })
     }
-    fetchReason(from, to).then(
+    fetchReason(a, b, stop.signal).then(
       r => put(r ? { state: 'ok', reason: r } : { state: 'gone' }),
       () => put({ state: 'fail' }),
     )
-    return () => {
-      live = false
-    }
-  }, [from, to])
+    return () => stop.abort()
+  }, [key, need])
+  if (quote) return { state: 'ok', reason: quote }
   return got?.key === key ? got.found : { state: 'wait' }
 }
 
@@ -50,20 +64,86 @@ function Quote({ r }: { r: Reason }) {
   return <q>{r.before}<mark>{r.word}</mark>{r.after}</q>
 }
 
-/** 駅と駅の間: 前の記事のどの文に、次の記事が出てくるか。 */
-function Leg({ from, to }: { from: Stop; to: Stop }) {
-  const f = useReason(from.title, to.title)
+/** 駅と駅の間: 前の記事のどの文に、次の記事が出てくるか。turn = 読む番が来た。 */
+function Leg({ from, to, turn, onDone }: { from: Stop; to: Stop; turn: boolean; onDone: (id: number) => void }) {
+  const [asked, setAsked] = useState(false)
+  if (turn && !asked) setAsked(true)
+  // 後から届く文の場所は、先に空けておく(届いても、下の駅を動かさない)。
+  const [held] = useState(!to.quote && !thrifty())
+  const f = useReason(from, to, asked)
+  const box = useRef<HTMLDivElement>(null)
+  const dwell = useRef(0)
+  const done = f.state !== 'wait'
+  useEffect(() => {
+    if (done) onDone(to.id)
+  }, [done, onDone, to.id])
+  useEffect(() => () => clearTimeout(dwell.current), [])
+  const enter = (e: PointerEvent): void => {
+    if (e.pointerType === 'mouse') dwell.current = window.setTimeout(() => setAsked(true), DWELL)
+  }
+  const ask = (): void => {
+    setAsked(true)
+    box.current?.focus({ preventScroll: true }) // 押したボタンは消えるので、焦点を引き継ぐ
+  }
   return (
-    <div className="leg">
-      {f.state === 'ok' && <Quote r={f.reason} />}
-      {f.state === 'wait' && <span className="wait">本文を読んでいます</span>}
-      {f.state === 'gone' && <span>いまの本文には見当たりません(データ取得後に書き換えられたようです)</span>}
-      {f.state === 'fail' && <span>本文を読めませんでした</span>}
+    <div className="leg" ref={box} tabIndex={-1} onPointerEnter={enter} onPointerLeave={() => clearTimeout(dwell.current)}>
+      <div className={held ? 'say held' : 'say'}>
+        {f.state === 'ok' && <Quote r={f.reason} />}
+        {f.state === 'wait' && (held || asked) && <span className={asked ? 'ghost on' : 'ghost'} role="img" aria-label="つながりの一文を読んでいます" />}
+        {f.state === 'wait' && !held && !asked && <button onClick={ask}>なぜ繋がるのかを読む</button>}
+        {f.state === 'gone' && <span>いまの本文には見当たりません(データ取得後に書き換えられたようです)</span>}
+        {f.state === 'fail' && <span>本文を読めませんでした</span>}
+      </div>
       <small>
         {f.state === 'ok' && f.reason.section && `「${f.reason.section}」の節 ・ `}
         {from.out.toLocaleString('ja-JP')} 本のリンクから{to.mutual && ' ・ 互いに言及'}
       </small>
     </div>
+  )
+}
+
+/** 道のり: 駅と、駅の間の一文。一文は、上の区間から 1 つずつ読む。 */
+function Way({ atlas, stops, at }: { atlas: Atlas; stops: Stop[]; at: number }) {
+  const [begun, setBegun] = useState(false)
+  const [read, setRead] = useState<ReadonlySet<number>>(new Set())
+  const row = useRef<HTMLLIElement>(null)
+  const onDone = useCallback((id: number) => setRead(s => new Set(s).add(id)), [])
+  useEffect(() => {
+    if (thrifty()) return
+    const t = window.setTimeout(() => setBegun(true), LINGER)
+    return () => clearTimeout(t)
+  }, [])
+  useEffect(() => {
+    row.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  }, [at])
+  // 着いたときに見せられるよう、次の駅の冒頭文と画像を、いまの駅の分の後に読んでおく。
+  const here = at >= 0 ? stops[at].title : null
+  const next = stops[at + 1]?.title
+  useEffect(() => {
+    if (!begun || !next) return
+    let live = true
+    void (async () => {
+      if (here) await fetchSummary(here)
+      if (live) await glance(next)
+    })()
+    return () => {
+      live = false
+    }
+  }, [begun, here, next])
+  const turn = begun ? stops.findIndex((s, i) => i > 0 && !read.has(s.id)) : -1
+  return (
+    <ol className="stops">
+      {stops.map((s, i) => (
+        <li key={s.id} ref={i === at ? row : undefined}
+            className={i === at ? 'here' : i < at ? 'past' : ''} style={tone(fieldOf(atlas, s.galaxy).color)}>
+          {i > 0 && <Leg from={stops[i - 1]} to={s} onDone={onDone} turn={i === turn || (at >= 0 && (i === at || i === at + 1))} />}
+          <button onClick={() => visitStop(i)} aria-current={i === at ? 'step' : undefined}>
+            <i /><span className="t">{s.title}</span>
+            <span className="s">{atlas.galaxies[s.galaxy].label}</span>
+          </button>
+        </li>
+      ))}
+    </ol>
   )
 }
 
@@ -76,12 +156,8 @@ export function RouteCard({ atlas, scene }: { atlas: Atlas; scene: RouteScene })
   const stops = stopsOf(scene)
   const here = at >= 0 ? stops[at] : null
   const end = at === stops.length - 1
-  const nearable = api.near !== undefined && !plan.options.some(o => o.key === 'near')
+  const nearable = api.near !== undefined && !plan.full && !plan.options.some(o => o.key === 'near')
   const seekable = plan.others === 'unasked' || nearable
-  const row = useRef<HTMLLIElement>(null)
-  useEffect(() => {
-    row.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
-  }, [at])
   const color = fieldOf(atlas, (here ?? stops[0]).galaxy).color
   const title = <h1>{plan.from.title}<em>から</em>{plan.to.title}<em>まで</em></h1>
   if (plan.yet) {
@@ -135,18 +211,7 @@ export function RouteCard({ atlas, scene }: { atlas: Atlas; scene: RouteScene })
         </>
       )}
       <h2>道のり</h2>
-      <ol className="stops">
-        {stops.map((s, i) => (
-          <li key={s.id} ref={i === at ? row : undefined}
-              className={i === at ? 'here' : i < at ? 'past' : ''} style={tone(fieldOf(atlas, s.galaxy).color)}>
-            {i > 0 && <Leg from={stops[i - 1]} to={s} />}
-            <button onClick={() => visitStop(i)} aria-current={i === at ? 'step' : undefined}>
-              <i /><span className="t">{s.title}</span>
-              <span className="s">{atlas.galaxies[s.galaxy].label}</span>
-            </button>
-          </li>
-        ))}
-      </ol>
+      <Way key={stops.map(s => s.id).join()} atlas={atlas} stops={stops} at={at} />
       {here ? <Lead key={here.id} title={here.title} />
         : <p className="count">引用: ウィキペディア日本語版(<a href={LICENSE_URL} target="_blank" rel="noreferrer">CC BY-SA 4.0</a>)</p>}
     </Card>
@@ -162,7 +227,7 @@ export function Caption() {
 }
 
 function CaptionText({ from, to }: { from: Stop; to: Stop }) {
-  const f = useReason(from.title, to.title)
+  const f = useReason(from, to)
   if (f.state !== 'ok') return null
   return (
     <div className="caption">

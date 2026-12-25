@@ -18,17 +18,19 @@ import { Shelf } from './shelf.ts'
 import type { Read } from './shelf.ts'
 
 /** 読めるデータの形式の版(wu/atlas/site.py の FORMAT と揃える)。 */
-export const FORMAT = 4
+export const FORMAT = 5
 
 export interface Head {
   format: number
   version: string
   /** 元にしたダンプの日付(YYYY-MM-DD。分からなければ無い)。 */
   dump_date?: string
-  /** 星の位置の区切り(明るい順の何番目までか)。 */
-  pos: number[]
+  /** 席を最初に読む星の数(明るい順)。 */
+  first: number
   /** リンクのブロックの大きさ。 */
   block: number
+  /** 解いてある航路の、まとまりの数。 */
+  trips: number
   shelves: Record<string, number[]>
 }
 
@@ -50,7 +52,16 @@ interface Kin {
   why: number[]
 }
 
-type Picks = Record<'any' | 'known', [id: number, title: string, galaxy: number][]>
+type Picks = [id: number, title: string, galaxy: number][]
+
+/**
+ * 解いてある航路のひとまとまり: 駅になる記事と、航路ごとの道。path は記事の何番目か、mutual は駅ごとの印、
+ * quotes は最短の道だけに付く、区間ごとの一文(見つからなければ 0)。
+ */
+interface Trips {
+  stops: [id: number, title: string, out: number][]
+  trips: [key: string, path: number[], mutual: number, quotes?: (0 | [before: string, word: string, after: string, section: string])[]][][]
+}
 
 const has = (sorted: Int32Array, v: number): boolean => {
   let lo = 0
@@ -88,9 +99,13 @@ export class Library {
   private readonly two: Shelf<Two | null>
   private hops: Promise<Hops> | null = null
   private pool: Promise<Picks> | null = null
+  private readonly pieces: number
+  /** 次に見せる、解いてある航路。 */
+  private trips: Promise<Option[][]> | null = null
 
   constructor(read: Read, head: Head, places: Place[], indeg: Int32Array, cross: Uint8Array) {
     this.read = read
+    this.pieces = head.trips
     this.g = new Graph(read, head.shelves, head.block, places, indeg, cross)
     this.names = new Names(this.g, read, head.shelves)
     this.router = new Router(this.g, id => this.twoSteps(id))
@@ -118,11 +133,12 @@ export class Library {
     return this.brief(id)
   }
 
-  async titles(galaxy: number): Promise<string[]> {
+  /** 銀河の中の番号(有名な順)が from 以上 to 未満の題名。 */
+  async titles(galaxy: number, from = 0, to = Infinity): Promise<{ from: number; names: string[] }> {
     const { start, n } = this.g.places[galaxy]
-    const ids = Array.from({ length: n }, (_, i) => start + i)
+    const ids = Array.from({ length: Math.max(0, Math.min(n, to) - from) }, (_, i) => start + from + i)
     const title = await this.names.titles(ids)
-    return ids.map(title)
+    return { from, names: ids.map(title) }
   }
 
   async search(q: string, limit: number, live: () => void = () => {}, early: (h: SearchHit[]) => void = () => {}): Promise<SearchHit[]> {
@@ -138,23 +154,52 @@ export class Library {
   }
 
   /** 行き先の候補(書き出しのときに選んだ中から)。 */
-  async picks(n: number, known: boolean): Promise<Brief[]> {
+  async picks(n: number): Promise<Brief[]> {
     this.pool ??= this.read('picks.json').then(b => JSON.parse(new TextDecoder().decode(b)) as Picks)
       .catch((e: unknown) => {
         this.pool = null
         throw e
       })
-    const all = (await this.pool)[known ? 'known' : 'any']
+    const all = await this.pool
     const chosen = new Set<number>()
     while (chosen.size < Math.min(n, all.length)) chosen.add(Math.floor(Math.random() * all.length))
     return [...chosen].map(i => ({ id: all[i][0], title: all[i][1], galaxy: all[i][2] }))
   }
 
+  /** 書き出しのときに解いてある航路をひとつ(すべての道。駅から出ているリンクは含まない)。 */
+  async trip(): Promise<Option[]> {
+    for (;;) {
+      const some = await (this.trips ??= this.readTrips())
+      const one = some.pop()
+      if (!some.length) this.trips = null
+      if (one) return one
+    }
+  }
+
+  private readTrips(): Promise<Option[][]> {
+    const work = this.read(`trips.${Math.floor(Math.random() * this.pieces)}.bin`).then(inflate).then(b => {
+      const { stops, trips } = JSON.parse(new TextDecoder().decode(b)) as Trips
+      return trips.map(options => options.map(([key, path, mutual, quotes]): Option => ({
+        key,
+        stops: path.map((i, k) => {
+          const [id, title, out] = stops[i]
+          const stop: Stop = { id, title, galaxy: this.g.galaxy[id], out }
+          if (k) stop.mutual = ((mutual >> k) & 1) === 1
+          const q = k && quotes?.[k - 1]
+          if (q) stop.quote = { before: q[0], word: q[1], after: q[2], section: q[3] }
+          return stop
+        }),
+      })))
+    })
+    work.catch(() => (this.trips = null))
+    return work
+  }
+
   // ---- 先読み ----------------------------------------------------------------
 
-  /** 記事と航路で必ず使う目次。 */
+  /** 記事と航路で必ず使う目次と、おまかせの航路(ひとまとまり約 4 KB)。 */
   async warm(): Promise<void> {
-    await Promise.all([this.g.out.open(), this.g.in.open(), this.rel.open(), this.names.open(), this.two.open()])
+    await Promise.all([this.g.out.open(), this.g.in.open(), this.rel.open(), this.names.open(), this.two.open(), this.trips ??= this.readTrips()])
   }
 
   /** a を出発地とする航路で最初に読むもの(リンクと 2 歩先の表。合わせて約 30 KB)。 */
@@ -312,7 +357,8 @@ export class Library {
     return new Hops(from, to, cost, G)
   }
 
-  private async stops(path: number[]): Promise<Stop[]> {
+  /** 道の駅(題名・リンクの数・名の知れた行き先つき)。 */
+  async stops(path: number[]): Promise<Stop[]> {
     const [briefs, outOf] = await Promise.all([this.briefs(path), this.g.out.of(path)])
     return briefs.map((b, k) => {
       const out = outOf(b.id)

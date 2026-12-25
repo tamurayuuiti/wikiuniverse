@@ -1,5 +1,5 @@
 // src/data/wiki.ts
-// Wikipedia から記事の要約と画像を取得する(記事を開いたときだけ)。
+// Wikipedia から記事の要約と画像を取得する(開いた記事と、次に行く記事の分だけ)。
 //
 // 注意:
 // - 外部への通信はここの要約と画像(Wikimedia)、航路の理由(reason.ts)だけ。取得できなくても
@@ -40,4 +40,10 @@ export function fetchSummary(title: string): Promise<Summary | null> {
     if (cache.size > 200) cache.delete(cache.keys().next().value as string)
   }
   return p
+}
+
+/** 次に行く記事の要約と画像を、先に読んでおく。 */
+export async function glance(title: string): Promise<void> {
+  const s = await fetchSummary(title)
+  if (s?.image) new Image().src = s.image
 }

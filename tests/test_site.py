@@ -4,10 +4,12 @@
   1. 関連記事の選び方が、サーバの計算(query.Atlas)と一致すること。2 歩先の表が、
      リンクを 1 本ずつたどった結果と一致すること
   2. ブラウザ側の読み手(viewer/src/data/site/)が、検索・別名・関連記事・航路で
-     サーバと同じ答えを出すこと(Node.js があるときだけ。無ければその旨を表示)
+     サーバと同じ答えを出すこと。星の席の位置が、出版した位置と一致すること。
+     解いて配る航路が、その場で探した道と同じ良さであること(Node.js があるときだけ。無ければその旨を表示)
   3. 確認用の配信が、ファイルの一部だけの要求に正しく応えること
 を確かめる。数十秒・ネットワーク不要(HTTP は 127.0.0.1 の空きポートのみ)。
 """
+import base64
 import json
 import os
 import shutil
@@ -15,7 +17,6 @@ import subprocess
 import sys
 import threading
 import urllib.request
-import zlib
 from argparse import Namespace
 from pathlib import Path
 
@@ -25,7 +26,7 @@ sys.path.insert(0, ROOT)
 
 import numpy as np  # noqa: E402
 
-from wu.atlas import naming, site  # noqa: E402
+from wu.atlas import naming, seats, site  # noqa: E402
 from wu.atlas.build import _csr  # noqa: E402
 from wu.atlas.kin import Kin  # noqa: E402
 from wu.atlas.query import RELATED, Atlas  # noqa: E402
@@ -91,14 +92,20 @@ def write_world():
         np.save(idx / f"{name}.npy", arr)
     deg = np.diff(in_ptr)
     mag = np.rint(255 * np.log2(1 + deg) / np.log2(2 + deg.max())).astype(np.uint8)
-    pos = rng.integers(-32767, 32768, (N, 3)).astype("<i2")
+    kind = ["medium" if g % 5 == 0 else "galaxy" for g in range(G)]
+    made = [seats.assign(rng.normal(size=(int(e - s), 3)), g, kind[g] == "medium")
+            for g, (s, e) in enumerate(zip(first, first[1:]))]
+    np.save(idx / "seat.npy", np.concatenate([of for _, of, _ in made]))
+    (idx / "forms.bin").write_bytes(seats.encode_forms([form for form, _, _ in made]))
+    pos = np.rint(np.concatenate([seat[of] for _, of, seat in made]) * 32767).astype("<i2")
     (d.atlas / "stars.bin").write_bytes(
         b"WUA1" + np.uint32(N).tobytes() + pos.tobytes() + mag.tobytes())
     U = {"meta": {"schema_version": 1, "generated_at": "t", "n_articles": N,
                   "n_links": len(out_idx)},
          "fields": [{"key": "x", "name": "x", "color": "#fff"}],
          "macros": [{"id": m, "field": 0} for m in range(5)],
-         "galaxies": [{"macro": g % 5, "start": int(first[g]), "n": int(first[g + 1] - first[g])}
+         "galaxies": [{"macro": g % 5, "start": int(first[g]), "n": int(first[g + 1] - first[g]),
+                       "kind": kind[g]}
                       for g in range(G)]}
     (d.atlas / "universe.json").write_text(json.dumps(U), "utf-8")
     return d
@@ -118,6 +125,8 @@ def answers(at, titles):
     starts = np.flatnonzero((at.indeg >= site.TWO_IN) & (at.outdeg >= site.TWO_OUT) & ~at.cross)
     pairs += [(int(rng.choice(starts)), int(b)) for b in rng.choice(cross, 40)]
     return {
+        "forms": forms(),
+        "stars": np.fromfile(Dirs(BASE).atlas / "stars.bin", "<i2", 3 * N, offset=8).tolist(),
         "search": [[w, at.search(w, 8)] for w in words],
         "lookup": [[w, at.alias(w)] for w in words],
         "titles": [[g, at.titles(g)] for g in range(G)],
@@ -159,18 +168,23 @@ def check_two(d, at):
     site._W.clear()
 
 
-def check_stars(d, H):
-    """2 つに分けた星の位置(上位・下位バイト)を合わせると、元の位置に戻る。"""
-    out = d.site / "d" / H["version"]
-    raw = np.frombuffer((d.atlas / "stars.bin").read_bytes(), np.uint8)[8:]
-    pos, mag = raw[:6 * N].reshape(N, 3, 2), raw[6 * N:].astype(int)
-    order = np.argsort(-mag, kind="stable")
-    high = np.empty((N, 3), np.uint8)
-    for k, (i, j) in enumerate(zip(H["pos"], H["pos"][1:])):
-        part = zlib.decompress((out / f"pos.{k}.bin").read_bytes(), -15)
-        high[order[i:j]] = np.frombuffer(part, np.uint8).reshape(3, j - i).T
-    low = np.frombuffer((out / "fine.bin").read_bytes(), np.uint8).reshape(N, 3)
-    assert (pos == np.stack([low, high], 2)).all()
+def forms():
+    """形の種類と大きさをひととおり。席の位置を、画面側の計算と比べる。"""
+    rng = np.random.default_rng(3)
+    size = [900, 700, 300, 299, 120, 60, 9, 2, 1, 0]
+    medium = [False, True, False, False, False, True, False, False, False, False]
+    made = [seats.assign(rng.normal(size=(n, 3)) * [1, 0.7, 0.3], g, m)
+            for g, (n, m) in enumerate(zip(size, medium))]
+    for (form, of, seat), n in zip(made, size):
+        assert sorted(of.tolist()) == list(range(n)) and np.linalg.norm(seat, axis=1).max(initial=0) <= 1
+    b = seats.encode_forms([m[0] for m in made])
+    for (form, *_), back in zip(made, seats.decode_forms(b, size, medium)):
+        assert form.disk == back.disk
+        for x, y in ((form.quat, back.quat), (form.table, back.table)):
+            assert np.array_equal(x, y) if x is not None else y is None
+    return {"b": base64.b64encode(b).decode(),
+            "galaxies": [{"n": n, "kind": "medium" if m else "galaxy"} for n, m in zip(size, medium)],
+            "seats": [np.rint(seat * 32767).astype(int).ravel().tolist() for _, _, seat in made]}
 
 
 def check_http():
@@ -198,6 +212,11 @@ def main():
     check_related(at)
     check_two(d, at)
     site.TWO_IN, site.TWO_OUT = 3, 5      # 小さな宇宙でも、2 歩先の表を持つ記事を作る
+    site.TRIPS = 60
+    assert site._quotes(d, [], 1, print) == {}       # 本文のダンプが無ければ、付けずに進む
+    site._quotes = lambda dirs, trips, jobs, log: {
+        (a, b): [f"{a}から", str(b), "へ。", "節"] for t in trips for a, b in site._legs(t[0])}
+    site.FIRST = 400                      # 席順が後から届く星も作る
     args = Namespace(base=BASE, jobs=2, force=False, piece=60, block=40)
     site.main(args)
     head = d.site / "site.json"
@@ -213,7 +232,6 @@ def main():
     for name, files in H["shelves"].items():
         for k, size in enumerate(files):
             assert (d.site / "d" / H["version"] / f"{name}.{k}.bin").stat().st_size == size
-    check_stars(d, H)
     check_http()
 
     ans = Path(BASE) / "answers.json"

@@ -6,6 +6,7 @@
 // - 記事はすべて星番号(id)で受け渡しする。星番号は出版のたびに変わりうるため、
 //   URL など長く残る場所にはタイトルを使い、lookup で解決する。
 
+import type { Reason } from './reason'
 import { siteApi } from './site/client'
 
 export interface Brief {
@@ -41,7 +42,10 @@ export interface Stop extends Brief {
   mutual?: boolean
   /** この記事から出ているリンクの総数と、そのうち名の知れた行き先。 */
   out: number
-  links: number[]
+  /** 解いてある航路(trip)では、旅に出て stops で読むまで無い。 */
+  links?: number[]
+  /** 前の駅の本文で、この記事に触れている一文(解いてある航路の最短の道だけ。無ければ reason.ts で読む)。 */
+  quote?: Reason
 }
 
 export interface Option {
@@ -58,6 +62,8 @@ export interface Plan {
   yet?: 'seeking' | 'lost'
   /** 別の道を探したか(静的サイト版だけ。サーバは最初からすべての道を返す)。 */
   others?: 'unasked' | 'seeking' | 'done'
+  /** 話題をつたう道まで、すべて調べてある(静的サイト版の、解いてある航路)。 */
+  full?: boolean
 }
 
 export interface Api {
@@ -65,7 +71,8 @@ export interface Api {
   search: (q: string, signal?: AbortSignal, early?: (hits: SearchHit[]) => void) => Promise<SearchHit[]>
   article: (id: number, signal?: AbortSignal) => Promise<Article>
   lookup: (title: string) => Promise<Brief>
-  titles: (galaxy: number) => Promise<string[]>
+  /** 銀河の中の番号(有名な順)が from 以上 to 未満の題名。サーバは、いつも全部を返す。 */
+  titles: (galaxy: number, from: number, to: number) => Promise<{ from: number; names: string[] }>
   brief: (id: number) => Promise<Brief>
   /** 道の一覧。静的サイト版では最短の道だけを返す(ほかの道は読む量が多いので、others と near で探す)。 */
   routes: (from: number, to: number, signal?: AbortSignal) => Promise<Option[]>
@@ -73,7 +80,12 @@ export interface Api {
   others?: (from: number, to: number, first: number[], found: (o: Option[]) => void, signal: AbortSignal) => Promise<Option[]>
   /** 話題をつたう道を探す。known より良い道が無ければ null。サーバは routes で一緒に返す。 */
   near?: (from: number, to: number, known: number[][]) => Promise<Option | null>
+  /** known = 名の知れた記事だけから(サーバだけ。静的サイト版は trip を使う)。 */
   picks: (n: number, known?: boolean) => Promise<Brief[]>
+  /** 書き出しのときに解いてある、名の知れた 2 記事の間の航路をひとつ(静的サイト版だけ)。 */
+  trip?: () => Promise<Option[]>
+  /** 道の駅を、名の知れた行き先つきで読む(静的サイト版だけ)。 */
+  stops?: (path: number[]) => Promise<Stop[]>
   /** この記事を出発地とする航路に要るものを、先に読んでおく(静的サイト版だけ)。 */
   prepare?: (from: number) => void
 }
@@ -92,7 +104,7 @@ const serverApi: Api = {
   search: (q, signal) => call('search', { q, limit: 8 }, signal),
   article: (id, signal) => call('article', { id }, signal),
   lookup: title => call('lookup', { title }),
-  titles: galaxy => call('titles', { galaxy }),
+  titles: async galaxy => ({ from: 0, names: await call('titles', { galaxy }) }),
   brief: id => call('brief', { id }),
   routes: (from, to, signal) => call('routes', { from, to }, signal),
   picks: (n, known = false) => call('picks', { n, known: known ? 1 : 0 }),
