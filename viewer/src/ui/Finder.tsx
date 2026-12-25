@@ -3,9 +3,10 @@
 //
 // 注意:
 // - 日本語入力の変換を確定する Enter では、候補を決定しない。
+// - 選ばれている候補に少しとどまったら onAim で知らせる(決める前に、中身を読み始められる)。
 // - value を渡すと、入力していない間はその題名を見せる(航路の両端)。
 
-import { useId, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import type { KeyboardEvent, Ref } from 'react'
 import type { Brief, SearchHit } from '@/data/api'
 import { api } from '@/data/api'
@@ -13,15 +14,19 @@ import { fieldOf } from '@/data/atlas'
 import { useStore } from '@/state/store'
 import { say } from '@/state/voyage'
 
+/** 候補をこの時間(ms)選んだままなら、決めそうだとみなす。 */
+const AIM = 150
+
 interface Props {
   label: string
   placeholder: string
   value?: Brief | null
   onPick: (b: Brief) => void
+  onAim: (b: Brief) => void
   inputRef?: Ref<HTMLInputElement>
 }
 
-export function Finder({ label, placeholder, value = null, onPick, inputRef }: Props) {
+export function Finder({ label, placeholder, value = null, onPick, onAim, inputRef }: Props) {
   const atlas = useStore(s => s.atlas)
   const list = useId()
   const timer = useRef(0)
@@ -31,6 +36,15 @@ export function Finder({ label, placeholder, value = null, onPick, inputRef }: P
   const [hits, setHits] = useState<SearchHit[] | null>(null)
   const [at, setAt] = useState(0)
   const q = typed ?? ''
+  const aim = hits?.[at]
+
+  useEffect(() => {
+    if (!aim) return
+    const t = window.setTimeout(() => {
+      if (answered.current === q) onAim(aim) // 書き足した後の、前の入力への候補は数えない
+    }, AIM)
+    return () => window.clearTimeout(t)
+  }, [aim, q, onAim])
 
   const run = async (text: string): Promise<SearchHit[]> => {
     flight.current?.abort()
@@ -99,7 +113,10 @@ export function Finder({ label, placeholder, value = null, onPick, inputRef }: P
         value={typed ?? value?.title ?? ''}
         onChange={e => change(e.target.value)}
         onKeyDown={key}
-        onFocus={e => e.currentTarget.select()}
+        onFocus={e => {
+          e.currentTarget.select()
+          api.openSearch?.()
+        }}
         onBlur={() => {
           // 端の入力は、選ばずに離れたら元の題名へ戻す。検索は書きかけを残す。
           stop()

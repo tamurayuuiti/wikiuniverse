@@ -130,6 +130,27 @@ export class Names {
 
   // ---- 検索 ------------------------------------------------------------------
 
+  /** さがす言葉によらず要る目次(計約 0.4 MB)を読み、有名な順の並びを作っておく。 */
+  async openSearch(): Promise<void> {
+    await Promise.all([this.open(), this.openHeads(), this.abc.open(), this.gram.open(), this.pop.open()])
+    this.byFame()
+  }
+
+  private openHeads(): Promise<Heads> {
+    return this.heads ??= this.read('abc.top').then(inflate).then(b => {
+      const v = new Varints(b)
+      const h: Heads = { first: [], best: [] }
+      while (v.at < b.length) {
+        h.first.push(v.bytes(v.next()))
+        h.best.push(Array.from({ length: v.next() }, () => [v.next(), v.next()]))
+      }
+      return h
+    }).catch((e: unknown) => {
+      this.heads = null
+      throw e
+    })
+  }
+
   /**
    * 点数の高い順の星番号。別名と完全一致する記事は先頭に置く。
    * 珍しい言葉は途中の一致を探し終えるまで長いので、別名と前方一致の分を先に early へ渡す。
@@ -196,19 +217,7 @@ export class Names {
 
   /** key で始まる名前のうち、点数の上位 k 件を必ず含む候補を渡す。 */
   private async prefixed(key: Uint8Array, k: number, found: (id: number, size: number) => void): Promise<void> {
-    this.heads ??= this.read('abc.top').then(inflate).then(b => {
-      const v = new Varints(b)
-      const h: Heads = { first: [], best: [] }
-      while (v.at < b.length) {
-        h.first.push(v.bytes(v.next()))
-        h.best.push(Array.from({ length: v.next() }, () => [v.next(), v.next()]))
-      }
-      return h
-    }).catch((e: unknown) => {
-      this.heads = null
-      throw e
-    })
-    const [h] = await Promise.all([this.heads, this.abc.open()])
+    const [h] = await Promise.all([this.openHeads(), this.abc.open()])
     if (k > TOP) throw new Error(`検索で求められるのは ${TOP} 件までです`)
     const n = h.first.length
     const starts = (t: Uint8Array): boolean => t.length >= key.length && compareBytes(t.subarray(0, key.length), key) === 0

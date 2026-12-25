@@ -14,7 +14,7 @@ import type { Article, Brief, Option, Plan, Stop } from '@/data/api'
 import { api } from '@/data/api'
 import { galaxyOf } from '@/data/atlas'
 import { thrifty } from '@/data/site/client'
-import { glance } from '@/data/wiki'
+import { fetchSummary, glance } from '@/data/wiki'
 import { stopsOf, useStore } from './store'
 import type { ArticleScene, Mode, RouteScene, State } from './store'
 
@@ -282,7 +282,7 @@ async function showRoute(ends: { from: Brief; to: Brief }, record: boolean, foun
   set({ busy: true })
   if (record) writeUrl(routeHash(plan, 0))
   try {
-    const options = await api.routes(from.id, to.id, signal)
+    const options = await solve(from.id, to.id, signal)
     if (signal.aborted) return
     showScene({ kind: 'route', plan: { from, to, options, others: api.others && 'unasked' }, pick: found?.(options) ?? 0, at: -1 })
   } catch (e) {
@@ -292,6 +292,45 @@ async function showRoute(ends: { from: Brief; to: Brief }, record: boolean, foun
   } finally {
     if (!signal.aborted) set({ busy: false })
   }
+}
+
+/** 入力欄で選ばれている候補への、先に解き始めた航路(1 つだけ)。 */
+let aimed: { key: string; work: Promise<Option[]>; stop: AbortController } | null = null
+
+/** 両端の間の道。先に解き始めてあれば、その答えを待つ。 */
+function solve(a: number, b: number, signal: AbortSignal): Promise<Option[]> {
+  const ready = aimed
+  aimed = null
+  if (ready?.key !== `${a}-${b}`) {
+    ready?.stop.abort()
+    return api.routes(a, b, signal)
+  }
+  signal.addEventListener('abort', () => ready.stop.abort(), { once: true })
+  return ready.work
+}
+
+/** 航路の端の候補が選ばれている: もう片端が決まっていれば道を解き始め、出発地だけなら要るものを読む。 */
+function aimRoute(from: Brief | null, to: Brief | null): void {
+  if (!api.prepare || thrifty() || !from || from.id === to?.id) return
+  if (!to) return api.prepare(from.id)
+  const key = `${from.id}-${to.id}`
+  if (aimed?.key === key) return
+  aimed?.stop.abort()
+  const stop = new AbortController()
+  const mine = aimed = { key, work: api.routes(from.id, to.id, stop.signal), stop }
+  mine.work.catch(() => {
+    if (aimed === mine) aimed = null
+  })
+}
+
+export const aimFrom = (b: Brief): void => aimRoute(b, useStore.getState().to)
+export const aimTo = (b: Brief): void => aimRoute(useStore.getState().from, b)
+
+/** 検索の候補が選ばれている: 中身と冒頭文を先に読む(画像は、開いてから)。 */
+export function aimArticle(b: Brief): void {
+  if (!api.prepare || thrifty()) return
+  detailOf(b.id).catch(() => undefined)
+  void fetchSummary(b.title)
 }
 
 /** 解いてある航路を見せる。 */
@@ -411,6 +450,34 @@ export function setPreview(preview: number | null): void {
 
 /** 先に選んで中身を読み始めてある、次の「どこかへ」の行き先。 */
 let spare: Promise<Brief> | null = null
+/** 次の「おまかせの航路」。 */
+let spareTrip: Promise<Option[]> | null = null
+
+/** 次の「どこかへ」の行き先を 1 つだけ用意しておく。旅が始まるまでは、Wikipedia へは頼まない。 */
+export function stock(): void {
+  if (!api.prepare || thrifty() || spare) return
+  spare = api.picks(1).then(([one]) => {
+    detailOf(one.id).catch(() => undefined)
+    if (useStore.getState().started) void glance(one.title)
+    return one
+  })
+  spare.catch(() => {
+    spare = null
+  })
+}
+
+/** 次の「おまかせの航路」を 1 つだけ選び、星の席順と最初の駅の冒頭文を用意しておく。 */
+function stockTrip(): void {
+  if (!api.trip || thrifty() || spareTrip) return
+  spareTrip = api.trip().then(options => {
+    useStore.getState().atlas?.seat?.(options.flatMap(o => o.stops.map(s => s.galaxy)), true)
+    void fetchSummary(options[0].stops[0].title)
+    return options
+  })
+  spareTrip.catch(() => {
+    spareTrip = null
+  })
+}
 
 export function toggleField(i: number): void {
   const next = new Set(useStore.getState().fields)
@@ -432,7 +499,12 @@ export function toggleBare(): void {
 export async function surprise(): Promise<void> {
   let next: Promise<void> | undefined
   if (useStore.getState().mode === 'route') {
-    if (api.trip) return attempt(api.trip(), showTrip)
+    if (api.trip) {
+      const ready = spareTrip
+      spareTrip = null
+      await attempt(ready ?? api.trip(), showTrip)
+      return stockTrip()
+    }
     await attempt(api.picks(2, true), ([from, to]) => {
       next = showRoute({ from, to }, true)
     })
@@ -444,16 +516,7 @@ export async function surprise(): Promise<void> {
     next = visit(one, true)
   })
   await next
-  // 続けて押されることが多いので、次の行き先を 1 つだけ用意しておく。
-  if (!api.prepare || thrifty() || spare) return
-  spare = api.picks(1).then(([one]) => {
-    detailOf(one.id).catch(() => undefined)
-    void glance(one.title)
-    return one
-  })
-  spare.catch(() => {
-    spare = null
-  })
+  stock() // 続けて押されることが多い
 }
 
 /** URL の内容を画面へ反映する(起動時と、ブラウザの戻る・進む)。 */

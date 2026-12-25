@@ -181,8 +181,8 @@ function usher(read: Read, hall: Hall, tell: (gal: number) => void): Required<Pi
     busy = false
   }
   return {
-    seat: gals => {
-      line = []
+    seat: (gals, ahead = false) => {
+      if (!ahead) line = []
       void fetchAll([...gals])
     },
     seatNear: gals => {
@@ -267,5 +267,8 @@ export const siteApi: Api = {
   near: (from, to, known) => ask('near', [from, to, known]),
   prepare: from => {
     if (!thrifty()) ask('prepare', [from]).catch(() => undefined)
+  },
+  openSearch: () => {
+    if (!thrifty()) ask('openSearch', []).catch(() => undefined)
   },
 }

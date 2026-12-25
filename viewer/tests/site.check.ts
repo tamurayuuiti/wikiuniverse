@@ -22,8 +22,13 @@ const root = join(site, 'd', head.version)
 const answers = JSON.parse(await readFile(file, 'utf8'))
 
 const used = { asks: 0, bytes: 0, two: 0 }
+/** 丸ごと読んだファイル(目次など)。 */
+const whole: string[] = []
 const read = async (name, from, to) => {
-  if (from === undefined) return new Uint8Array(await readFile(join(root, name)))
+  if (from === undefined) {
+    whole.push(name)
+    return new Uint8Array(await readFile(join(root, name)))
+  }
   used.asks++
   if (name.startsWith('two.')) used.two++
   used.bytes += to - from
@@ -87,6 +92,13 @@ async function each(label, list, work) {
 }
 
 await each('検索', answers.search, async ([q, want]) => assert.deepEqual(await lib.search(q, 8), want, q))
+{ // 入力欄に触れたときに目次を読んでおけば、検索で丸ごと読むのは、2 文字の組の見出し(小さい)だけになる
+  const ready = fresh()
+  await ready.openSearch()
+  const before = whole.length
+  for (const [q, want] of answers.search) assert.deepEqual(await ready.search(q, 8), want, q)
+  assert.ok(whole.length - before <= 1, whole.slice(before).join())
+}
 await each('別名', answers.lookup, async ([q, want]) => {
   const got = await lib.lookup(q).then(b => b.id, () => null)
   assert.equal(got, want, q)
@@ -167,6 +179,16 @@ await each('航路(すべて)', answers.routes, async ([a, b, want]) => {
   if (mine) assert.equal(new Set(ids(mine)).size, mine.stops.length)
   better[x < y - 1e-6 ? 'near' : 'same']++
 })
+{ // ひとまとまりを使い切ったら、次に頼まれる前に続きを読み始める
+  const ready = fresh()
+  const reads = () => whole.filter(f => f.startsWith('trips.')).length
+  const before = reads()
+  await ready.trip()
+  assert.equal(reads(), before + 1)
+  const { trips } = ready as unknown as { trips: Promise<unknown[]> }
+  for (let left = (await trips).length; left > 0; left--) await ready.trip()
+  assert.equal(reads(), before + 2)
+}
 const trips = await Promise.all(Array.from({ length: 80 }, () => lib.trip()))
 await each('解いてある航路', trips, async options => {
   const [first] = options

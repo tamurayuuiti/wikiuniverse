@@ -12,7 +12,7 @@ import type { Atlas } from '@/data/atlas'
 import { fieldOf } from '@/data/atlas'
 import { PAIRS } from '@/data/pairs'
 import { useStore } from '@/state/store'
-import { foresee, openArticle, openPair, resumeRoute, setEnd, setMode, surprise, swapEnds } from '@/state/voyage'
+import { aimArticle, aimFrom, aimTo, foresee, openArticle, openPair, resumeRoute, setEnd, setMode, surprise, swapEnds } from '@/state/voyage'
 import { About } from './About'
 import { Finder } from './Finder'
 
@@ -62,7 +62,7 @@ export function Entry({ atlas }: { atlas: Atlas }) {
             <circle cx="8.5" cy="8.5" r="5.5" fill="none" stroke="currentColor" strokeWidth="1.6" />
             <path d="M13 13l4.5 4.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
           </svg>
-          <Finder label="記事をさがす" placeholder="記事をさがす" onPick={b => void openArticle(b)} />
+          <Finder label="記事をさがす" placeholder="記事をさがす" onPick={b => void openArticle(b)} onAim={aimArticle} />
           <kbd>/</kbd>
         </div>
       ) : <Planner atlas={atlas} />}
@@ -90,10 +90,10 @@ function Planner({ atlas }: { atlas: Atlas }) {
     <>
       <div className="box ends">
         <label className="end" style={tone(color(from))}>
-          <i /><Finder inputRef={a} label="出発地" placeholder="どこから" value={from} onPick={x => setEnd('from', x)} />
+          <i /><Finder inputRef={a} label="出発地" placeholder="どこから" value={from} onPick={x => setEnd('from', x)} onAim={aimFrom} />
         </label>
         <label className="end" style={tone(color(to))}>
-          <i /><Finder inputRef={b} label="目的地" placeholder="どこへ" value={to} onPick={x => setEnd('to', x)} />
+          <i /><Finder inputRef={b} label="目的地" placeholder="どこへ" value={to} onPick={x => setEnd('to', x)} onAim={aimTo} />
         </label>
         <button className="swap" onClick={swapEnds} disabled={!from && !to} title="出発地と目的地を入れ替える" aria-label="出発地と目的地を入れ替える">
           <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">

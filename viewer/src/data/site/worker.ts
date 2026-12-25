@@ -14,7 +14,7 @@ export interface Setup {
   cross: Uint8Array
 }
 
-export type Method = 'search' | 'article' | 'lookup' | 'titles' | 'brief' | 'routes' | 'others' | 'near' | 'picks' | 'trip' | 'stops' | 'warm' | 'prepare'
+export type Method = 'search' | 'article' | 'lookup' | 'titles' | 'brief' | 'routes' | 'others' | 'near' | 'picks' | 'trip' | 'stops' | 'warm' | 'prepare' | 'openSearch'
 
 /** 画面 → 計算 */
 export type Ask =
@@ -47,6 +47,7 @@ function run(lib: Library, id: number, method: Method, args: unknown[]): Promise
     case 'others': return lib.others(a as number, b as number, c as number[], o => active.has(id) && post({ id, part: o }), live)
     case 'warm': return lib.warm()
     case 'prepare': return lib.prepare(a as number)
+    case 'openSearch': return lib.openSearch()
     case 'near': return lib.near(a as number, b as number, c as number[][], live)
   }
 }

@@ -88,6 +88,8 @@ export interface Api {
   stops?: (path: number[]) => Promise<Stop[]>
   /** この記事を出発地とする航路に要るものを、先に読んでおく(静的サイト版だけ)。 */
   prepare?: (from: number) => void
+  /** 検索の目次を、先に読んでおく(静的サイト版だけ)。 */
+  openSearch?: () => void
 }
 
 async function call<T>(path: string, params: Record<string, string | number>, signal?: AbortSignal): Promise<T> {
