@@ -305,6 +305,7 @@ function showTrip(options: Option[]): void {
   wish = null
   quest?.abort()
   showScene({ kind: 'route', plan, pick: 0, at: -1 })
+  set({ busy: false }) // 場面を移ると、この問い合わせ(attempt)の側では消されない
   writeUrl(routeHash(plan, 0))
 }
 
