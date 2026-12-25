@@ -21,7 +21,7 @@ const head = JSON.parse(await readFile(join(site, 'site.json'), 'utf8')) as Head
 assert.equal(head.format, FORMAT, `画面が読めるデータの形式は ${FORMAT} です`)
 const data = join(site, 'd', head.version)
 for (const k of Array(head.trips).keys()) await stat(join(data, `trips.${k}.bin`))
-for (const name of ['universe.json', 'indeg.bin', 'cross.bin', 'hop.bin', 'forms.bin', 'first.bin', 'seat.bin', 'picks.json']) await stat(join(data, name))
+for (const name of ['universe.json', 'indeg.bin', 'cross.bin', 'forms.bin', 'first.bin', 'seat.bin', 'picks.json']) await stat(join(data, name))
 for (const [name, sizes] of Object.entries(head.shelves)) {
   await stat(join(data, `${name}.idx`))
   for (const [k, size] of sizes.entries()) assert.equal((await stat(join(data, `${name}.${k}.bin`))).size, size, `${name}.${k}.bin の大きさ`)

@@ -282,7 +282,11 @@ async function showRoute(ends: { from: Brief; to: Brief }, record: boolean, foun
   set({ busy: true })
   if (record) writeUrl(routeHash(plan, 0))
   try {
-    const options = await solve(from.id, to.id, signal)
+    const options = await solve(from.id, to.id, signal, ([o]) => {
+      if (signal.aborted) return
+      const stops = o.stops.map(x => ({ ...x, title: x.id === from.id ? from.title : x.id === to.id ? to.title : '' }))
+      showScene({ kind: 'route', plan: { from, to, options: [{ ...o, stops }], others: api.others && 'unasked', unnamed: true }, pick: 0, at: -1 })
+    })
     if (signal.aborted) return
     showScene({ kind: 'route', plan: { from, to, options, others: api.others && 'unasked' }, pick: found?.(options) ?? 0, at: -1 })
   } catch (e) {
@@ -294,18 +298,29 @@ async function showRoute(ends: { from: Brief; to: Brief }, record: boolean, foun
   }
 }
 
+interface Aimed {
+  key: string
+  work: Promise<Option[]>
+  stop: AbortController
+  /** 決まっているが、駅の題名を待っている道。 */
+  bare?: Option[]
+  /** bare を受け取る係。 */
+  early?: (o: Option[]) => void
+}
 /** 入力欄で選ばれている候補への、先に解き始めた航路(1 つだけ)。 */
-let aimed: { key: string; work: Promise<Option[]>; stop: AbortController } | null = null
+let aimed: Aimed | null = null
 
-/** 両端の間の道。先に解き始めてあれば、その答えを待つ。 */
-function solve(a: number, b: number, signal: AbortSignal): Promise<Option[]> {
+/** 両端の間の道。先に解き始めてあれば、その答えを待つ。early には、題名の無い道を先に渡す。 */
+function solve(a: number, b: number, signal: AbortSignal, early: (o: Option[]) => void): Promise<Option[]> {
   const ready = aimed
   aimed = null
   if (ready?.key !== `${a}-${b}`) {
     ready?.stop.abort()
-    return api.routes(a, b, signal)
+    return api.routes(a, b, signal, early)
   }
   signal.addEventListener('abort', () => ready.stop.abort(), { once: true })
+  ready.early = early
+  if (ready.bare) early(ready.bare)
   return ready.work
 }
 
@@ -317,8 +332,12 @@ function aimRoute(from: Brief | null, to: Brief | null): void {
   if (aimed?.key === key) return
   aimed?.stop.abort()
   const stop = new AbortController()
-  const mine = aimed = { key, work: api.routes(from.id, to.id, stop.signal), stop }
-  mine.work.catch(() => {
+  const work = api.routes(from.id, to.id, stop.signal, o => {
+    mine.bare = o
+    mine.early?.(o)
+  })
+  const mine: Aimed = aimed = { key, work, stop }
+  work.then(() => (mine.bare = undefined), () => {
     if (aimed === mine) aimed = null
   })
 }
@@ -347,10 +366,13 @@ function showTrip(options: Option[]): void {
   writeUrl(routeHash(plan, 0))
 }
 
+/** まだ旅に出られない航路か。 */
+const unfit = (plan: Plan): boolean => plan.yet !== undefined || plan.unnamed === true
+
 function showScene(scene: RouteScene): void {
   const { from, to } = scene.plan
   set({ mode: 'route', scene, from, to, started: true, hover: null, preview: null, playing: false })
-  if (!scene.plan.yet) set({ last: scene }) // 引けていない航路へは戻れない
+  if (!unfit(scene.plan)) set({ last: scene }) // 引けていない航路へは戻れない
 }
 
 function routeHash(plan: Plan, pick: number): string {
@@ -407,7 +429,7 @@ export function resumeRoute(): void {
 /** 別の道に乗り換える(出発前の眺めに戻る)。 */
 export function pickOption(pick: number): void {
   const { scene } = useStore.getState()
-  if (scene.kind !== 'route' || scene.plan.yet) return
+  if (scene.kind !== 'route' || unfit(scene.plan)) return
   showScene({ ...scene, pick, at: -1 })
   // 道の選び直しは履歴に積まない(「戻る」で航路の前へ戻れるように)。
   history.replaceState(null, '', `#${routeHash(scene.plan, pick)}`)
@@ -416,7 +438,7 @@ export function pickOption(pick: number): void {
 /** 駅へ行く(-1 は航路の全体)。 */
 export function visitStop(at: number, playing = false): void {
   const { scene } = useStore.getState()
-  if (scene.kind !== 'route' || scene.plan.yet || at < -1 || at >= stopsOf(scene).length) return
+  if (scene.kind !== 'route' || unfit(scene.plan) || at < -1 || at >= stopsOf(scene).length) return
   const next = { ...scene, at }
   set({ scene: next, last: next, playing, preview: null, hover: null })
   if (at >= 0) void dress(next)
@@ -436,7 +458,7 @@ async function dress({ plan, pick }: RouteScene): Promise<void> {
 
 export function setPlaying(playing: boolean): void {
   const { scene } = useStore.getState()
-  if (scene.kind !== 'route' || scene.plan.yet) return
+  if (scene.kind !== 'route' || unfit(scene.plan)) return
   // 出発前か終点で再生を押したら、最初から旅を始める。
   if (playing && (scene.at < 0 || scene.at === stopsOf(scene).length - 1)) visitStop(0, true)
   else set({ playing })

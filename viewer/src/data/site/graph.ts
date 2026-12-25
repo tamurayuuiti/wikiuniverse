@@ -47,6 +47,11 @@ export interface Place {
   macro: number
 }
 
+/** 話題をつたう道の一歩の費用: どの一歩にもかかる分 / 同じ銀河団の別の銀河へ / 別の銀河団へ。 */
+export const STEP = 2
+export const HOP_NEAR = 1.5
+export const HOP_FAR = 4
+
 export class Graph {
   readonly n: number
   readonly out: Links
@@ -79,12 +84,17 @@ export class Graph {
 
   /** 記事 u → v の「話題の飛び」の大きさ。 */
   step(u: number, v: number): number {
-    return 2 + this.jump(this.galaxy[u], this.galaxy[v]) + 0.35 * Math.log2(4 + this.indeg[v])
+    return STEP + this.jump(this.galaxy[u], this.galaxy[v]) + this.fame(v)
   }
 
-  jump(a: number, b: number): number {
+  /** 記事 v に着く一歩に加わる、有名さの分。 */
+  fame(v: number): number {
+    return 0.35 * Math.log2(4 + this.indeg[v])
+  }
+
+  private jump(a: number, b: number): number {
     if (a === b) return 0
-    return this.places[a].macro === this.places[b].macro ? 1.5 : 4
+    return this.places[a].macro === this.places[b].macro ? HOP_NEAR : HOP_FAR
   }
 }
 

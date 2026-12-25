@@ -12,7 +12,7 @@ import { Graph } from './graph.ts'
 import type { Place } from './graph.ts'
 import { Names } from './names.ts'
 import type { Found } from './names.ts'
-import { Hops, Router } from './route.ts'
+import { Router } from './route.ts'
 import type { Rule, Two } from './route.ts'
 import { Shelf } from './shelf.ts'
 import type { Read } from './shelf.ts'
@@ -97,7 +97,6 @@ export class Library {
   private readonly router: Router
   private readonly rel: Shelf<{ b: Uint8Array; rows: number }>
   private readonly two: Shelf<Two | null>
-  private hops: Promise<Hops> | null = null
   private pool: Promise<Picks> | null = null
   private readonly pieces: number
   /** 次に見せる、解いてある航路。 */
@@ -279,14 +278,17 @@ export class Library {
 
   // ---- 航路 ------------------------------------------------------------------
 
-  /** 最短の道だけの一覧。 */
-  async routes(a: number, b: number, live: () => void = () => {}): Promise<Option[]> {
+  /** 最短の道だけの一覧。early には、道が決まった時点で、題名などの無い駅を渡す。 */
+  async routes(
+    a: number, b: number, live: () => void = () => {}, early: (o: Option[]) => void = () => {},
+  ): Promise<Option[]> {
     this.check(a)
     this.check(b)
     if (a === b) throw new Error('出発地と目的地が同じです')
     const first = await this.router.find(a, b, { avoid: true }, live)
       ?? await this.router.find(a, b, { avoid: false }, live) // 交差点を避けると道が無い
     if (!first) throw new Error('リンクをたどって行ける道がありません')
+    early([{ key: 'short', stops: first.map(id => ({ id, title: '', galaxy: this.g.galaxy[id], out: 0 })) }])
     return [{ key: 'short', stops: await this.stops(first) }]
   }
 
@@ -329,11 +331,7 @@ export class Library {
 
   /** 話題をつたう道。known(すでに出した道)のどれかが最もなだらかなら null。 */
   async near(a: number, b: number, known: number[][], live: () => void = () => {}): Promise<Option | null> {
-    this.hops ??= this.read('hop.bin').then(inflate).then(x => this.parseHops(x)).catch((e: unknown) => {
-      this.hops = null
-      throw e
-    })
-    const path = await this.router.near(a, b, this.avoidable(known), known, await this.hops, live)
+    const path = await this.router.near(a, b, this.avoidable(known), known, live)
     return path && { key: 'near', stops: await this.stops(path) }
   }
 
@@ -342,24 +340,6 @@ export class Library {
     await this.two.open()
     if (this.two.firstRow(this.two.pieceOf(id)) !== id) return null
     return (await this.two.rows([id]))(id)[0]
-  }
-
-  private parseHops(x: Uint8Array): Hops {
-    const v = new Varints(x)
-    const from: number[] = []
-    const to: number[] = []
-    const cost: number[] = []
-    const G = this.g.places.length
-    for (let g = 0; g < G; g++) {
-      const n = v.next()
-      const at = to.length
-      for (let i = 0, h = 0; i < n; i++) {
-        from.push(g)
-        to.push((h += v.next()))
-      }
-      for (let i = 0; i < n; i++) cost.push(2 + this.g.jump(g, to[at + i]) + 0.35 * Math.log2(4 + v.next()))
-    }
-    return new Hops(from, to, cost, G)
   }
 
   /** 道の駅(題名・リンクの数・名の知れた行き先つき)。 */

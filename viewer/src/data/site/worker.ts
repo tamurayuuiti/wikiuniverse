@@ -43,7 +43,7 @@ function run(lib: Library, id: number, method: Method, args: unknown[]): Promise
     case 'picks': return lib.picks(a as number)
     case 'trip': return lib.trip()
     case 'stops': return lib.stops(a as number[])
-    case 'routes': return lib.routes(a as number, b as number, live)
+    case 'routes': return lib.routes(a as number, b as number, live, o => active.has(id) && post({ id, part: o }))
     case 'others': return lib.others(a as number, b as number, c as number[], o => active.has(id) && post({ id, part: o }), live)
     case 'warm': return lib.warm()
     case 'prepare': return lib.prepare(a as number)

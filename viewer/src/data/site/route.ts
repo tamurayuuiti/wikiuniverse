@@ -8,12 +8,13 @@
 //   (= 全部読んだのと同じ答えだと分かった時点で止まる)。
 // - 手間のかかる記事が出発地なら、2 歩先の表(記事ごとに 1 つ)を先に読む。どの記事へ
 //   最低いくらの重みで行けるかが分かるので、つながる所だけを確かめれば済む。
-// - 話題をつたう道は、銀河どうしの最も易しい一歩から「あと最低どれだけかかるか」を
-//   見積もり、見込みの無い記事を読まずに捨てる。
+// - 話題をつたう道も両端から広げる。向かいの波の先端までに最低どれだけかかるかを見積もり、
+//   見込みのある記事から少しずつ読む。今の道に勝てる記事が無くなったら、残りは読まない。
 //
 // 注意:
 // - 記事数ぶんの配列は使い回す(1 件の探索を終えるまで、次の探索を始めない)。
 
+import { HOP_FAR, HOP_NEAR, STEP } from './graph.ts'
 import type { Graph, Links } from './graph.ts'
 
 /** 通ってよい記事の条件。 */
@@ -41,6 +42,9 @@ const BEAM = 4000
 const NEAR_DEPTH = 3
 /** 波面を結ぶリンクを探すとき、最初に読む手間(単位は shelf.ts の Blocks.tally。回を追うごとに倍にする)。 */
 const BATCH = 600
+/** 話題をつたう道で、最初に読む手間と、回を追うごとに増やす倍率(往復を増やさないよう、大きく増やす)。 */
+const NEAR_BATCH = 800
+const NEAR_GROW = 4
 const FAR = 60 // 話題をつたう道の、費用の最初の上限
 
 /** 片側から広げた波。 */
@@ -293,85 +297,112 @@ export class Router {
     return s
   }
 
-  /**
-   * 話題の飛びの合計が、known のどれよりも小さい道。無ければ null。
-   * hops = 銀河 → 銀河の最も易しい一歩。avoid が偽(交差点しか道が無い)なら見積もりを使わない。
-   */
-  async near(a: number, b: number, avoid: boolean, known: number[][], hops: Hops, live: () => void = () => {}): Promise<number[] | null> {
+  /** 話題の飛びの合計が、known のどれよりも小さい道。無ければ null。avoid = 交差点を避けるか。 */
+  async near(a: number, b: number, avoid: boolean, known: number[][], live: () => void = () => {}): Promise<number[] | null> {
     const { g } = this
     const ok = (v: number): boolean => !(avoid && g.isCross(v))
     let best = Math.min(FAR, ...known.filter(p => p.length > 2).map(p => this.leaps(p))) - 1e-9
     let path: number[] | null = null
-    const [outA, inB] = await Promise.all([g.out.of([a]), g.in.of([b])])
-    const zero = new Float64Array(g.places.length)
-    const seed = (ids: Int32Array, step: (v: number) => number): Float64Array => {
-      const d = new Float64Array(g.places.length).fill(Infinity)
-      for (const v of ids) if (ok(v)) d[g.galaxy[v]] = Math.min(d[g.galaxy[v]], step(v))
-      return d
-    }
-    const sides: Side[] = [
-      // rest = 反対側の端まで、あと最低どれだけかかるか(銀河ごと)
-      { links: g.out, end: b, home: a, rest: avoid ? hops.reach(seed(inB(b), v => g.step(v, b)), true) : zero,
-        step: (u, v) => g.step(u, v), levels: [{ id: [a], cost: [0], back: [-1] }], where: [] },
-      { links: g.in, end: a, home: b, rest: avoid ? hops.reach(seed(outA(a), v => g.step(a, v)), false) : zero,
-        step: (u, v) => g.step(v, u), levels: [{ id: [b], cost: [0], back: [-1] }], where: [] },
-    ]
-    const indexOf = (s: Side, k: number): Map<number, number> =>
-      (s.where[k] ??= new Map(s.levels[k].id.map((v, i) => [v, i])))
+    await Promise.all([g.out.of([a]), g.in.of([b])])
+    const side = (links: Links, home: number, end: number, ahead: boolean): Side => ({
+      links, home, end, ahead, levels: [{ id: [home], cost: [0], back: [-1] }], where: [new Map([[home, 0]])], left: [],
+    })
+    const sides = [side(g.out, a, b, true), side(g.in, b, a, false)]
 
     for (;;) {
       live()
       // 読む手間の少ない側を 1 段進める。
-      const plans = sides.map(s => {
+      const plans = sides.map((s, k) => {
         if (s.levels.length > NEAR_DEPTH) return null
         const L = s.levels[s.levels.length - 1]
-        const bound = (i: number): number => L.cost[i] + (s.levels.length > 1 ? s.rest[g.galaxy[L.id[i]]] : 0)
-        const pick = L.id.map((_, i) => i)
-          .filter(i => L.id[i] !== s.end && bound(i) < best)
-          .sort((i, j) => bound(i) - bound(j)).slice(0, BEAM)
+        const rest = this.rest(sides[1 - k])
+        const bound = L.id.map((v, i) => L.cost[i] + rest[g.galaxy[v]] + (s.ahead ? 0 : g.fame(v)))
+        const hope = L.id.map((_, i) => i)
+          .filter(i => L.id[i] !== s.end && bound[i] < best)
+          .sort((i, j) => bound[i] - bound[j])
+        const pick = hope.slice(0, BEAM)
         const tally = s.links.tally()
-        return pick.length ? { s, L, pick, toll: pick.reduce((_, i) => tally(L.id[i]), 0) } : null
+        const toll = pick.map(i => tally(L.id[i]))
+        return pick.length ? { s, L, bound, pick, toll, left: hope.slice(BEAM) } : null
       }).filter(p => p !== null)
       if (!plans.length) return path
-      const { s, L, pick } = plans.reduce((p, q) => (q.toll < p.toll ? q : p))
+      const { s, L, bound, pick, toll, left } = plans.reduce((p, q) => (q.toll[q.toll.length - 1] < p.toll[p.toll.length - 1] ? q : p))
       const other = sides[s === sides[0] ? 1 : 0]
-      const lists = await s.links.of(pick.map(i => L.id[i]))
       const at = new Map<number, number>()
       const next: Level = { id: [], cost: [], back: [] }
-      for (const i of pick) {
-        const u = L.id[i]
-        for (const v of lists(u)) {
-          if (v === s.home || (v !== s.end && !ok(v))) continue
-          const c = L.cost[i] + s.step(u, v)
-          const k = at.get(v)
-          if (k === undefined) {
-            at.set(v, next.id.length)
-            next.id.push(v)
-            next.cost.push(c)
-            next.back.push(i)
-          } else if (c < next.cost[k]) {
-            next.cost[k] = c
-            next.back[k] = i
+      const depth = s.levels.push(next) - 1
+      s.where.push(at)
+      for (const i of left) s.left.push([L.id[i], L.cost[i]])
+      // 見込みのある順に読み、見つかった道に勝てない所まで来たら止める。
+      for (let i = 0, size = NEAR_BATCH; i < pick.length && bound[pick[i]] < best; size *= NEAR_GROW) {
+        live()
+        const from = i++
+        const before = from ? toll[from - 1] : 0
+        while (i < pick.length && bound[pick[i]] < best && toll[i] - before <= size) i++
+        const some = pick.slice(from, i)
+        const lists = await s.links.of(some.map(k => L.id[k]))
+        /** 今回、着いたか軽くなった記事(next の中の番号)。 */
+        const fresh = new Set<number>()
+        for (const k of some) {
+          const u = L.id[k]
+          for (const v of lists(u)) {
+            if (v === s.home || (v !== s.end && !ok(v))) continue
+            const c = L.cost[k] + (s.ahead ? g.step(u, v) : g.step(v, u))
+            const old = at.get(v)
+            if (old === undefined) {
+              fresh.add(next.id.length)
+              at.set(v, next.id.length)
+              next.id.push(v)
+              next.cost.push(c)
+              next.back.push(k)
+            } else if (c < next.cost[old]) {
+              fresh.add(old)
+              next.cost[old] = c
+              next.back[old] = k
+            }
           }
         }
-      }
-      const depth = s.levels.push(next) - 1
-      s.where[depth] = at
-      other.levels.forEach((o, j) => {
-        if (depth + j < 2) return // 直接のリンクは数えない
-        const map = indexOf(other, j)
-        next.id.forEach((v, i) => {
-          const k = map.get(v)
-          if (k === undefined || next.cost[i] + o.cost[k] >= best) return
-          const mine = walk(s, depth, i)
-          const rest = walk(other, j, k).slice(1)
-          const whole = s === sides[0] ? [...mine.reverse(), ...rest] : [...rest.reverse(), ...mine]
-          if (new Set(whole).size !== whole.length) return
-          best = next.cost[i] + o.cost[k]
-          path = whole
+        other.levels.forEach((o, j) => {
+          if (depth + j < 2) return // 直接のリンクは数えない
+          for (const n of fresh) {
+            const k = other.where[j].get(next.id[n])
+            if (k === undefined || next.cost[n] + o.cost[k] >= best) continue
+            const mine = walk(s, depth, n)
+            const rest = walk(other, j, k).slice(1)
+            const whole = s.ahead ? [...mine.reverse(), ...rest] : [...rest.reverse(), ...mine]
+            if (new Set(whole).size !== whole.length) continue
+            best = next.cost[n] + o.cost[k]
+            path = whole
+          }
         })
-      })
+      }
     }
+  }
+
+  /**
+   * 銀河ごとに、そこの記事から side の先端の段を通って端まで、あと最低どれだけかかるか。
+   * まだ見つかっていない道は、必ず先端の段か、読み残した記事へ 1 歩以上かけて入る(手前の段の
+   * ほかの記事へ入る道は、もう見つけてある)。
+   * 銀河の飛びは寄り道しても小さくならないので、先端へじかに入る一歩が最低になる。
+   */
+  private rest(side: Side): Float64Array {
+    const { g } = this
+    const L = side.levels[side.levels.length - 1]
+    const inGalaxy = new Float64Array(g.places.length).fill(Infinity)
+    const inMacro = new Map<number, number>()
+    let least = Infinity
+    const enter = (v: number, cost: number): void => {
+      // 一歩の費用には着く記事の重みが入る。目的地の側の費用には、まだ足していない。
+      const c = cost + (side.ahead ? 0 : g.fame(v))
+      const q = g.galaxy[v]
+      const { macro } = g.places[q]
+      if (c < inGalaxy[q]) inGalaxy[q] = c
+      if (c < (inMacro.get(macro) ?? Infinity)) inMacro.set(macro, c)
+      if (c < least) least = c
+    }
+    L.id.forEach((v, i) => enter(v, L.cost[i]))
+    for (const [v, cost] of side.left) enter(v, cost)
+    return inGalaxy.map((c, q) => STEP + Math.min(c, (inMacro.get(g.places[q].macro) ?? Infinity) + HOP_NEAR, least + HOP_FAR))
   }
 }
 
@@ -381,14 +412,16 @@ interface Level {
   back: number[]
 }
 
+/** 片側から広げた段。ahead = 出発地から、リンクの向きに広げる側。 */
 interface Side {
   links: Links
-  end: number
   home: number
-  rest: Float64Array
-  step: (u: number, v: number) => number
+  end: number
+  ahead: boolean
   levels: Level[]
   where: Map<number, number>[]
+  /** 1 段の上限(BEAM)を超えたために、見込みがあるのに読み残した記事と費用。 */
+  left: [id: number, cost: number][]
 }
 
 /** 出会った記事から、その側の端まで。 */
@@ -396,44 +429,4 @@ function walk(s: Side, depth: number, i: number): number[] {
   const path: number[] = []
   for (let d = depth, k = i; d >= 0; k = s.levels[d].back[k], d--) path.push(s.levels[d].id[k])
   return path
-}
-
-/** 銀河 → 銀河の最も易しい一歩の表。 */
-export class Hops {
-  private readonly from: Uint16Array
-  private readonly to: Uint16Array
-  private readonly cost: Float32Array
-  private readonly size: number
-
-  constructor(from: number[], to: number[], cost: number[], size: number) {
-    this.from = Uint16Array.from(from)
-    this.to = Uint16Array.from(to)
-    // 見積もりは実際より大きくなってはならない。単精度の丸めの分だけ下げておく。
-    this.cost = Float32Array.from(cost, c => c - 1e-5)
-    this.size = size
-  }
-
-  /** seed から各銀河までの最小の費用。back ならリンクを逆向きにたどる。 */
-  reach(seed: Float64Array, back: boolean): Float64Array {
-    const [src, dst] = back ? [this.to, this.from] : [this.from, this.to]
-    const start = new Uint32Array(this.size + 1)
-    for (const s of src) start[s + 1]++
-    for (let i = 0; i < this.size; i++) start[i + 1] += start[i]
-    const fill = start.slice()
-    const edge = new Uint32Array(src.length)
-    src.forEach((s, e) => (edge[fill[s]++] = e))
-    const d = seed.slice()
-    const done = new Uint8Array(this.size)
-    for (;;) {
-      let u = -1
-      for (let i = 0; i < this.size; i++) if (!done[i] && d[i] < Infinity && (u < 0 || d[i] < d[u])) u = i
-      if (u < 0) return d
-      done[u] = 1
-      for (let k = start[u]; k < start[u + 1]; k++) {
-        const e = edge[k]
-        const c = d[u] + this.cost[e]
-        if (c < d[dst[e]]) d[dst[e]] = c
-      }
-    }
-  }
 }

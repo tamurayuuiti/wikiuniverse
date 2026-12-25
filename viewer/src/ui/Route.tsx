@@ -64,13 +64,14 @@ function Quote({ r }: { r: Reason }) {
   return <q>{r.before}<mark>{r.word}</mark>{r.after}</q>
 }
 
-/** 駅と駅の間: 前の記事のどの文に、次の記事が出てくるか。turn = 読む番が来た。 */
+/** 駅と駅の間: 前の記事のどの文に、次の記事が出てくるか。turn = 読む番が来た。題名が届くまでは、場所だけを空けておく。 */
 function Leg({ from, to, turn, onDone }: { from: Stop; to: Stop; turn: boolean; onDone: (id: number) => void }) {
+  const named = from.title !== '' && to.title !== ''
   const [asked, setAsked] = useState(false)
   if (turn && !asked) setAsked(true)
   // 後から届く文の場所は、先に空けておく(届いても、下の駅を動かさない)。
   const [held] = useState(!to.quote && !thrifty())
-  const f = useReason(from, to, asked)
+  const f = useReason(from, to, asked && named)
   const box = useRef<HTMLDivElement>(null)
   const dwell = useRef(0)
   const done = f.state !== 'wait'
@@ -96,7 +97,7 @@ function Leg({ from, to, turn, onDone }: { from: Stop; to: Stop; turn: boolean; 
       </div>
       <small>
         {f.state === 'ok' && f.reason.section && `「${f.reason.section}」の節 ・ `}
-        {from.out.toLocaleString('ja-JP')} 本のリンクから{to.mutual && ' ・ 互いに言及'}
+        {from.out ? `${from.out.toLocaleString('ja-JP')} 本のリンクから` : '\u00a0'}{to.mutual && ' ・ 互いに言及'}
       </small>
     </div>
   )
@@ -130,7 +131,7 @@ function Way({ atlas, stops, at, linger }: { atlas: Atlas; stops: Stop[]; at: nu
       live = false
     }
   }, [begun, here, next])
-  const turn = begun ? stops.findIndex((s, i) => i > 0 && !read.has(s.id)) : -1
+  const turn = begun && stops.every(s => s.title) ? stops.findIndex((s, i) => i > 0 && !read.has(s.id)) : -1
   return (
     <ol className="stops">
       {stops.map((s, i) => (
@@ -138,7 +139,7 @@ function Way({ atlas, stops, at, linger }: { atlas: Atlas; stops: Stop[]; at: nu
             className={i === at ? 'here' : i < at ? 'past' : ''} style={tone(fieldOf(atlas, s.galaxy).color)}>
           {i > 0 && <Leg from={stops[i - 1]} to={s} onDone={onDone} turn={i === turn || (at >= 0 && (i === at || i === at + 1))} />}
           <button onClick={() => visitStop(i)} aria-current={i === at ? 'step' : undefined}>
-            <i /><span className="t">{s.title}</span>
+            <i /><span className="t">{s.title || '…'}</span>
             <span className="s">{atlas.galaxies[s.galaxy].label}</span>
           </button>
         </li>
@@ -148,7 +149,7 @@ function Way({ atlas, stops, at, linger }: { atlas: Atlas; stops: Stop[]; at: nu
 }
 
 const through = (o: Option): string =>
-  o.stops.length > 2 ? o.stops.slice(1, -1).map(s => s.title).join(' → ') : '直接つながっています'
+  o.stops.length > 2 ? o.stops.slice(1, -1).map(s => s.title || '…').join(' → ') : '直接つながっています'
 
 export function RouteCard({ atlas, scene }: { atlas: Atlas; scene: RouteScene }) {
   const playing = useStore(s => s.playing)
@@ -174,7 +175,7 @@ export function RouteCard({ atlas, scene }: { atlas: Atlas; scene: RouteScene })
       {title}
       <p className="sub">{end ? `リンクを ${stops.length - 1} 回たどって着きました` : `リンクを ${stops.length - 1} 回たどると着きます`}</p>
       <div className="acts">
-        <button className="main" onClick={() => setPlaying(!playing)}>
+        <button className="main" disabled={plan.unnamed} onClick={() => setPlaying(!playing)}>
           {at < 0 ? '出発する' : playing ? '止める' : end ? 'もう一度たどる' : '進む'}
         </button>
         {here && <button onClick={() => visitStop(-1)}>全体を見る</button>}
@@ -204,8 +205,8 @@ export function RouteCard({ atlas, scene }: { atlas: Atlas; scene: RouteScene })
           {plan.others === 'seeking' && <p className="sub" role="status">別の道を探しています</p>}
           {seekable && plan.others !== 'seeking' && (
             <div className="acts">
-              {plan.others === 'unasked' && <button onClick={() => void seekOthers()}>別の道を探す</button>}
-              {nearable && <button onClick={() => void seekNear()}>話題をつたう道を探す</button>}
+              {plan.others === 'unasked' && <button disabled={plan.unnamed} onClick={() => void seekOthers()}>別の道を探す</button>}
+              {nearable && <button disabled={plan.unnamed} onClick={() => void seekNear()}>話題をつたう道を探す</button>}
             </div>
           )}
         </>

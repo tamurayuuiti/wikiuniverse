@@ -60,6 +60,8 @@ export interface Plan {
   options: Option[]
   /** 最短の道がまだ分からない: 探している途中か、探せなかった(options は両端だけの仮のもの)。 */
   yet?: 'seeking' | 'lost'
+  /** 道は決まったが、途中の駅の題名とリンクの数がまだ届いていない(題名は空)。 */
+  unnamed?: boolean
   /** 別の道を探したか(静的サイト版だけ。サーバは最初からすべての道を返す)。 */
   others?: 'unasked' | 'seeking' | 'done'
   /** 話題をつたう道まで、すべて調べてある(静的サイト版の、解いてある航路)。 */
@@ -74,8 +76,11 @@ export interface Api {
   /** 銀河の中の番号(有名な順)が from 以上 to 未満の題名。サーバは、いつも全部を返す。 */
   titles: (galaxy: number, from: number, to: number) => Promise<{ from: number; names: string[] }>
   brief: (id: number) => Promise<Brief>
-  /** 道の一覧。静的サイト版では最短の道だけを返す(ほかの道は読む量が多いので、others と near で探す)。 */
-  routes: (from: number, to: number, signal?: AbortSignal) => Promise<Option[]>
+  /**
+   * 道の一覧。静的サイト版では最短の道だけを返し(ほかの道は読む量が多いので、others と near で探す)、
+   * 駅の題名を読む前に、題名の無い道を early へ渡す。
+   */
+  routes: (from: number, to: number, signal?: AbortSignal, early?: (o: Option[]) => void) => Promise<Option[]>
   /** 別の道と、有名な記事を通らない道。first = 最短の道。見つかるたびに、そこまでの一覧を found へ渡す。 */
   others?: (from: number, to: number, first: number[], found: (o: Option[]) => void, signal: AbortSignal) => Promise<Option[]>
   /** 話題をつたう道を探す。known より良い道が無ければ null。サーバは routes で一緒に返す。 */
