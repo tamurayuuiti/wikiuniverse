@@ -153,6 +153,7 @@ kbd { font: 12px/1 ui-monospace, monospace; padding: 4px 7px; border: 1px solid 
 .stops .s { grid-column: 2; font-size: 12px; color: var(--faint); }
 .leg { margin: 0 0 0 5px; padding: 5px 0 7px 18px; border-left: 1.5px dashed #6f86c4; font-size: 12.5px; line-height: 1.65; color: var(--faint); }
 .leg q { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; color: #b9c3de; }
+.stops .leg button { display: block; width: auto; padding: 0; color: var(--dim); text-decoration: underline; text-underline-offset: 3px; }
 .leg small { display: block; margin-top: 2px; font-size: 11px; color: var(--faint); }
 q { quotes: none; }
 mark { background: none; color: #ffe7b0; font-weight: 600; }

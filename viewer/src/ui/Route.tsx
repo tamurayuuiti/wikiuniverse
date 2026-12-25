@@ -1,8 +1,12 @@
 // src/ui/Route.tsx
 // 航路の案内: 道の選択、駅の一覧、「なぜ繋がるのか」の一文、旅の途中の字幕。
+//
+// 注意:
+// - 一文のために読む Wikipedia の本文は大きい(1 記事で 0.1〜0.4 MB)。触れられた区間と、
+//   旅でこれから通る区間だけを読む。
 
 import { useEffect, useRef, useState } from 'react'
-import type { CSSProperties } from 'react'
+import type { CSSProperties, PointerEvent } from 'react'
 import type { Option, Stop } from '@/data/api'
 import { api } from '@/data/api'
 import type { Atlas } from '@/data/atlas'
@@ -25,12 +29,16 @@ const NAMES: Record<string, string> = {
   quiet: '有名な記事を通らない道',
 }
 
+/** カーソルがこの時間(ms)とどまったら、読みたいものとみなす(通り過ぎただけでは読まない)。 */
+const DWELL = 150
+
 type Found = { state: 'wait' | 'gone' | 'fail' } | { state: 'ok'; reason: Reason }
 
-function useReason(from: string, to: string): Found {
+function useReason(from: string, to: string, wanted = true): Found {
   const key = `${from}\n${to}`
   const [got, setGot] = useState<{ key: string; found: Found } | null>(null)
   useEffect(() => {
+    if (!wanted) return
     let live = true
     const put = (found: Found): void => {
       if (live) setGot({ key: `${from}\n${to}`, found })
@@ -42,7 +50,7 @@ function useReason(from: string, to: string): Found {
     return () => {
       live = false
     }
-  }, [from, to])
+  }, [from, to, wanted])
   return got?.key === key ? got.found : { state: 'wait' }
 }
 
@@ -50,13 +58,26 @@ function Quote({ r }: { r: Reason }) {
   return <q>{r.before}<mark>{r.word}</mark>{r.after}</q>
 }
 
-/** 駅と駅の間: 前の記事のどの文に、次の記事が出てくるか。 */
-function Leg({ from, to }: { from: Stop; to: Stop }) {
-  const f = useReason(from.title, to.title)
+/** 駅と駅の間: 前の記事のどの文に、次の記事が出てくるか。soon = 旅でもうすぐ通る。 */
+function Leg({ from, to, soon }: { from: Stop; to: Stop; soon: boolean }) {
+  const [asked, setAsked] = useState(false)
+  if (soon && !asked) setAsked(true)
+  const f = useReason(from.title, to.title, asked)
+  const box = useRef<HTMLDivElement>(null)
+  const dwell = useRef(0)
+  useEffect(() => () => clearTimeout(dwell.current), [])
+  const enter = (e: PointerEvent): void => {
+    if (e.pointerType === 'mouse') dwell.current = window.setTimeout(() => setAsked(true), DWELL)
+  }
+  const ask = (): void => {
+    setAsked(true)
+    box.current?.focus({ preventScroll: true }) // 押したボタンは消えるので、焦点を引き継ぐ
+  }
   return (
-    <div className="leg">
+    <div className="leg" ref={box} tabIndex={-1} onPointerEnter={enter} onPointerLeave={() => clearTimeout(dwell.current)}>
+      {!asked && <button onClick={ask}>なぜ繋がるのかを読む</button>}
       {f.state === 'ok' && <Quote r={f.reason} />}
-      {f.state === 'wait' && <span className="wait">本文を読んでいます</span>}
+      {asked && f.state === 'wait' && <span className="wait">本文を読んでいます</span>}
       {f.state === 'gone' && <span>いまの本文には見当たりません(データ取得後に書き換えられたようです)</span>}
       {f.state === 'fail' && <span>本文を読めませんでした</span>}
       <small>
@@ -139,7 +160,7 @@ export function RouteCard({ atlas, scene }: { atlas: Atlas; scene: RouteScene })
         {stops.map((s, i) => (
           <li key={s.id} ref={i === at ? row : undefined}
               className={i === at ? 'here' : i < at ? 'past' : ''} style={tone(fieldOf(atlas, s.galaxy).color)}>
-            {i > 0 && <Leg from={stops[i - 1]} to={s} />}
+            {i > 0 && <Leg key={stops[i - 1].id} from={stops[i - 1]} to={s} soon={at >= 0 && (i === at || i === at + 1)} />}
             <button onClick={() => visitStop(i)} aria-current={i === at ? 'step' : undefined}>
               <i /><span className="t">{s.title}</span>
               <span className="s">{atlas.galaxies[s.galaxy].label}</span>
